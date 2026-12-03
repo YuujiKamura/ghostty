@@ -270,6 +270,7 @@ fn controlPlaneCaptureTail(ctx: *anyopaque, allocator: Allocator) !?[]u8 {
     const self: *App = @ptrCast(@alignCast(ctx));
     const surface = self.surface orelse return null;
     const viewport = try surface.viewportString(allocator);
+    defer allocator.free(viewport);
     return try allocator.dupe(u8, viewport);
 }
 

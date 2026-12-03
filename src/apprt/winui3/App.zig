@@ -2877,6 +2877,7 @@ fn controlPlaneCaptureTail(ctx: *anyopaque, allocator: Allocator, tab_idx: ?usiz
         },
         else => |e| return e,
     };
+    defer allocator.free(viewport);
     return try allocator.dupe(u8, viewport);
 }
 
@@ -2894,6 +2895,7 @@ fn controlPlaneCaptureHistory(ctx: *anyopaque, allocator: Allocator, tab_idx: ?u
         },
         else => |e| return e,
     };
+    defer allocator.free(history);
     return try allocator.dupe(u8, history);
 }
 

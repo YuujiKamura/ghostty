@@ -377,6 +377,7 @@ fn startWindows(self: *Command, arena: Allocator) !void {
         &process_information,
     ) == 0) return windows.unexpectedError(windows.kernel32.GetLastError());
 
+    windows.CloseHandle(process_information.hThread);
     self.pid = process_information.hProcess;
 }
 

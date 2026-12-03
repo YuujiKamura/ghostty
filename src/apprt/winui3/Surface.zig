@@ -740,6 +740,19 @@ pub fn Surface(comptime App: type) type {
                 self.ime_got_focus_token = 0;
                 self.ime_lost_focus_token = 0;
             }
+
+            // Unregister scrollbar ValueChanged on the UI STA thread so it
+            // doesn't fail with RPC_E_WRONG_THREAD during off-thread cleanup.
+            if (self.scroll_bar_insp) |sb| {
+                if (self.scroll_bar_value_changed_token != 0) {
+                    const rb = sb.queryInterface(com.IRangeBase) catch null;
+                    if (rb) |r| {
+                        defer r.release();
+                        r.RemoveValueChanged(self.scroll_bar_value_changed_token) catch {};
+                    }
+                    self.scroll_bar_value_changed_token = 0;
+                }
+            }
         }
 
         /// Release XAML element COM references and free allocated memory
