@@ -156,6 +156,7 @@ pub const ControlPlane = struct {
         close_tab = 2,
         switch_tab = 3,
         focus_window = 4,
+        set_tab_accent = 5,
     };
 
     // Capture function types for App.zig callbacks
@@ -352,6 +353,9 @@ pub const ControlPlane = struct {
                     if (diag.sentinel_emitted) @as(u8, 1) else @as(u8, 0),
                 },
             ) catch return "ERR|oom\n";
+        }
+        if (std.mem.startsWith(u8, req, "SET_TAB_ACCENT|")) {
+            return self.handleSetTabAccent(req, allocator);
         }
         if (self.cp) |*cp| {
             return self.handleRequestWith(request, allocator, cp, cpBackend);
@@ -912,6 +916,63 @@ pub const ControlPlane = struct {
     fn provFocus(ctx: *anyopaque) void {
         const self: *ControlPlane = @ptrCast(@alignCast(ctx));
         _ = postMessageWarn(self.hwnd, os.WM_APP_CONTROL_ACTION, @intFromEnum(Action.focus_window), 0, "WM_APP_CONTROL_ACTION");
+    }
+
+    /// Handle `SET_TAB_ACCENT|<tab_selector>|<color>` where `<tab_selector>` is a
+    /// 0-based index or `id=t_NNN` and `<color>` is a preset name, `#RRGGBB`, or `clear`.
+    fn handleSetTabAccent(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
+        var it = std.mem.splitScalar(u8, req, '|');
+        _ = it.next(); // "SET_TAB_ACCENT"
+        const tab_sel = it.next() orelse return allocator.dupe(u8, "ERR|usage: SET_TAB_ACCENT|<tab>|<color>\n") catch return "ERR|oom\n";
+        const color_str = it.next() orelse return allocator.dupe(u8, "ERR|usage: SET_TAB_ACCENT|<tab>|<color>\n") catch return "ERR|oom\n";
+
+        const tab_idx: usize = blk: {
+            if (std.mem.startsWith(u8, tab_sel, "id=")) {
+                const id_val = tab_sel[3..];
+                const raw_num = if (std.mem.startsWith(u8, id_val, "t_")) id_val[2..] else id_val;
+                const want_id = std.fmt.parseInt(u64, raw_num, 10) catch
+                    return allocator.dupe(u8, "ERR|invalid_tab_id\n") catch return "ERR|oom\n";
+                const list_fn = self.list_tab_ids_fn orelse
+                    return allocator.dupe(u8, "ERR|tab_ids_unavailable\n") catch return "ERR|oom\n";
+                const cb_ctx = self.callback_ctx orelse
+                    return allocator.dupe(u8, "ERR|not_initialized\n") catch return "ERR|oom\n";
+                const ids = list_fn(cb_ctx, allocator) catch
+                    return allocator.dupe(u8, "ERR|oom\n") catch return "ERR|oom\n";
+                defer allocator.free(ids);
+                for (ids, 0..) |tid, idx| {
+                    if (tid == want_id) break :blk idx;
+                }
+                return allocator.dupe(u8, "ERR|tab_not_found\n") catch return "ERR|oom\n";
+            }
+            break :blk std.fmt.parseInt(usize, tab_sel, 10) catch
+                return allocator.dupe(u8, "ERR|invalid_tab_index\n") catch return "ERR|oom\n";
+        };
+
+        const argb = parseAccentColor(color_str) orelse
+            return allocator.dupe(u8, "ERR|invalid_color\n") catch return "ERR|oom\n";
+
+        // Pack (tab_idx << 32) | argb into lparam (zero heap alloc across threads).
+        const packed_param: usize = (@as(usize, tab_idx & 0xFFFF_FFFF) << 32) | @as(usize, argb);
+        _ = postMessageWarn(self.hwnd, os.WM_APP_CONTROL_ACTION, @intFromEnum(Action.set_tab_accent), @bitCast(packed_param), "WM_APP_CONTROL_ACTION");
+        return std.fmt.allocPrint(allocator, "OK|tab={d}|argb=0x{x:0>8}\n", .{ tab_idx, argb }) catch return "ERR|oom\n";
+    }
+
+    fn parseAccentColor(raw: []const u8) ?u32 {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "clear") or std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off")) {
+            return 0;
+        }
+        if (std.ascii.eqlIgnoreCase(s, "green") or std.ascii.eqlIgnoreCase(s, "emerald")) return 0xFF10B981;
+        if (std.ascii.eqlIgnoreCase(s, "amber") or std.ascii.eqlIgnoreCase(s, "orange")) return 0xFFF59E0B;
+        if (std.ascii.eqlIgnoreCase(s, "blue") or std.ascii.eqlIgnoreCase(s, "cyan")) return 0xFF3B82F6;
+        if (std.ascii.eqlIgnoreCase(s, "purple") or std.ascii.eqlIgnoreCase(s, "violet")) return 0xFFA855F7;
+        if (std.ascii.eqlIgnoreCase(s, "red") or std.ascii.eqlIgnoreCase(s, "rose")) return 0xFFEF4444;
+        if (std.ascii.eqlIgnoreCase(s, "teal")) return 0xFF14B8A6;
+        if (s.len == 7 and s[0] == '#') {
+            const rgb = std.fmt.parseInt(u32, s[1..], 16) catch return null;
+            return 0xFF000000 | rgb;
+        }
+        return null;
     }
 
     fn provHwnd(ctx: *anyopaque) usize {

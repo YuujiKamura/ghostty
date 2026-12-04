@@ -2706,6 +2706,58 @@ pub fn solidBrush(color: gen.Color) !*gen.ISolidColorBrush {
     return createSolidColorBrush(color);
 }
 
+/// Apply (or clear when argb == 0) a 3px top role-accent border on both the
+/// TabViewItem and the terminal surface_grid. Must be called on the UI STA thread.
+pub fn applyTabAccent(self: *App, tab_idx: usize, argb: u32) void {
+    const surface = self.getSurface(tab_idx) orelse return;
+    if (argb == 0) {
+        const zero: gen.Thickness = .{ .Left = 0, .Top = 0, .Right = 0, .Bottom = 0 };
+        if (surface.tab_view_item_inspectable) |tvi| {
+            if (tvi.queryInterface(com.IControl)) |ctrl| {
+                defer ctrl.release();
+                ctrl.SetBorderThickness(zero) catch {};
+                ctrl.SetBorderBrush(null) catch {};
+            } else |_| {}
+        }
+        if (surface.surface_grid) |sg| {
+            if (sg.queryInterface(com.IGrid)) |grid| {
+                defer grid.release();
+                grid.SetBorderThickness(zero) catch {};
+                grid.SetBorderBrush(null) catch {};
+            } else |_| {}
+        }
+        return;
+    }
+
+    const color: gen.Color = .{
+        .A = @truncate(argb >> 24),
+        .R = @truncate(argb >> 16),
+        .G = @truncate(argb >> 8),
+        .B = @truncate(argb),
+    };
+    const brush = createSolidColorBrush(color) catch |err| {
+        log.warn("applyTabAccent: createSolidColorBrush failed: {}", .{err});
+        return;
+    };
+    defer brush.release();
+
+    const strip: gen.Thickness = .{ .Left = 0, .Top = 3, .Right = 0, .Bottom = 0 };
+    if (surface.tab_view_item_inspectable) |tvi| {
+        if (tvi.queryInterface(com.IControl)) |ctrl| {
+            defer ctrl.release();
+            ctrl.SetBorderBrush(@ptrCast(brush)) catch {};
+            ctrl.SetBorderThickness(strip) catch {};
+        } else |_| {}
+    }
+    if (surface.surface_grid) |sg| {
+        if (sg.queryInterface(com.IGrid)) |grid| {
+            defer grid.release();
+            grid.SetBorderBrush(@ptrCast(brush)) catch {};
+            grid.SetBorderThickness(strip) catch {};
+        } else |_| {}
+    }
+}
+
 pub fn updateSplitButtonVisual(self: *App) void {
     const panel = self.split_button_panel orelse return;
     const color_opt: ?gen.Color = switch (self.split_mode) {
@@ -3666,6 +3718,11 @@ pub fn handleWndProcMessage(self: *App, hwnd: os.HWND, msg: os.UINT, wparam: os.
                     if (self.hwnd) |h| {
                         _ = os.SetForegroundWindow(h);
                     }
+                },
+                .set_tab_accent => {
+                    const tab_idx: usize = param >> 32;
+                    const argb: u32 = @truncate(param);
+                    self.applyTabAccent(tab_idx, argb);
                 },
             }
             return 0;
