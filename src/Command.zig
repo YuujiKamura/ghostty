@@ -377,7 +377,7 @@ fn startWindows(self: *Command, arena: Allocator) !void {
         &process_information,
     ) == 0) return windows.unexpectedError(windows.kernel32.GetLastError());
 
-    windows.CloseHandle(process_information.hThread);
+    windows.CloseHandle(process_information.hThread); // UPSTREAM-SHARED-OK: leaked thread handle per spawn; plain bugfix upstream would take as-is
     self.pid = process_information.hProcess;
 }
 

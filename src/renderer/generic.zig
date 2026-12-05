@@ -1315,7 +1315,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.terminal_state_frame_count >= max_terminal_state_frame_count) {
                 self.terminal_state.deinit(self.alloc);
                 self.terminal_state = .empty;
-                self.terminal_state_frame_count = 0;
+                self.terminal_state_frame_count = 0; // UPSTREAM-SHARED-OK: counter never reset so state was rebuilt every frame after the first cap; plain bugfix
             }
             self.terminal_state_frame_count += 1;
 
