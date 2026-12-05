@@ -23,10 +23,14 @@ pub const MAX_B64_BYTES: usize = 45 * 1024;
 pub const MAX_RATIO: f64 = 0.40;
 /// Maximum fraction of the container dimension an image preview slot may occupy (55%).
 pub const MAX_IMAGE_RATIO: f64 = 0.55;
-/// Maximum allowed decoded local image path length (bytes).
+/// Maximum allowed decoded single local image path length (bytes).
 pub const MAX_IMAGE_PATH_BYTES: usize = 4096;
-/// Maximum allowed Base64-encoded image path length (bytes).
-pub const MAX_IMAGE_PATH_B64_BYTES: usize = 6 * 1024;
+/// Maximum allowed total decoded multi-page image paths payload (bytes, up to 20 paths).
+pub const MAX_IMAGE_PATHS_TOTAL_BYTES: usize = 24 * 1024;
+/// Maximum allowed Base64-encoded image paths field length (bytes).
+pub const MAX_IMAGE_PATH_B64_BYTES: usize = 34 * 1024;
+/// Maximum number of images/pages stacked vertically in one `SET_TAB_IMAGE` slot.
+pub const MAX_IMAGE_PAGES: usize = 20;
 /// Maximum allowed decoded image caption length (bytes).
 pub const MAX_IMAGE_CAPTION_BYTES: usize = 512;
 /// Maximum allowed Base64-encoded image caption length (bytes).
@@ -487,11 +491,13 @@ pub fn parseRequest(allocator: Allocator, req: []const u8) ParseError!ParsedRequ
 }
 
 pub const ImagePayload = struct {
-    path_utf8: []u8,
+    /// One or more validated local image paths (1..MAX_IMAGE_PAGES), rendered top-to-bottom.
+    paths_utf8: [][]u8,
     caption_utf8: ?[]u8 = null,
 
     pub fn deinit(self: *ImagePayload, allocator: Allocator) void {
-        allocator.free(self.path_utf8);
+        for (self.paths_utf8) |p| allocator.free(p);
+        allocator.free(self.paths_utf8);
         if (self.caption_utf8) |c| allocator.free(c);
         self.* = undefined;
     }
@@ -530,6 +536,7 @@ pub const Payload = union(enum) {
 pub const ImageValidationError = error{
     EmptyImagePath,
     ImagePathTooLarge,
+    TooManyImagePages,
     InvalidUtf8,
     NullByte,
     ControlCharForbidden,
@@ -641,7 +648,19 @@ pub fn checkLocalImageFileExists(path_utf8: []const u8) ImageValidationError!voi
     if (stat.kind != .file) return error.ImageNotAFile;
 }
 
-/// Parse `SET_TAB_IMAGE|<tab>|<edge>|<size>|<path_b64|clear>[|<caption_b64>]`.
+/// Verify on disk that every validated local image path exists and is a regular file.
+pub fn checkLocalImageFilesExist(paths: []const []u8) ImageValidationError!void {
+    if (paths.len == 0) return error.EmptyImagePath;
+    if (paths.len > MAX_IMAGE_PAGES) return error.TooManyImagePages;
+    for (paths) |path_utf8| {
+        try checkLocalImageFileExists(path_utf8);
+    }
+}
+
+/// Parse `SET_TAB_IMAGE|<tab>|<edge>|<size>|<paths_b64|clear>[|<caption_b64>]`.
+/// `<paths_b64>` decodes to either a single local image path or `\n`-separated
+/// local image paths (up to `MAX_IMAGE_PAGES` = 20). Every line undergoes the
+/// same strict local-path and extension validation.
 pub fn parseImageRequest(allocator: Allocator, req: []const u8) ParseImageError!ParsedImageRequest {
     var it = std.mem.splitScalar(u8, req, '|');
     const cmd = it.next() orelse return error.InvalidImageUsage;
@@ -674,15 +693,39 @@ pub fn parseImageRequest(allocator: Allocator, req: []const u8) ParseImageError!
     if (path_raw.len > MAX_IMAGE_PATH_B64_BYTES) return error.ImagePathTooLarge;
 
     const decoder = std.base64.standard.Decoder;
-    const decoded_path_len = decoder.calcSizeForSlice(path_raw) catch return error.InvalidBase64;
-    if (decoded_path_len == 0) return error.EmptyImagePath;
-    if (decoded_path_len > MAX_IMAGE_PATH_BYTES) return error.ImagePathTooLarge;
+    const decoded_len = decoder.calcSizeForSlice(path_raw) catch return error.InvalidBase64;
+    if (decoded_len == 0) return error.EmptyImagePath;
+    if (decoded_len > MAX_IMAGE_PATHS_TOTAL_BYTES) return error.ImagePathTooLarge;
 
-    const decoded_path = try allocator.alloc(u8, decoded_path_len);
-    errdefer allocator.free(decoded_path);
-    decoder.decode(decoded_path, path_raw) catch return error.InvalidBase64;
+    const decoded_raw = try allocator.alloc(u8, decoded_len);
+    defer allocator.free(decoded_raw);
+    decoder.decode(decoded_raw, path_raw) catch return error.InvalidBase64;
 
-    try validateImagePath(decoded_path);
+    if (std.mem.indexOfScalar(u8, decoded_raw, 0) != null) return error.NullByte;
+    if (!std.unicode.utf8ValidateSlice(decoded_raw)) return error.InvalidUtf8;
+
+    const trimmed_block = std.mem.trimRight(u8, decoded_raw, "\r\n");
+    if (trimmed_block.len == 0) return error.EmptyImagePath;
+
+    var paths_list = std.ArrayListUnmanaged([]u8){};
+    errdefer {
+        for (paths_list.items) |p| allocator.free(p);
+        paths_list.deinit(allocator);
+    }
+
+    var line_it = std.mem.splitScalar(u8, trimmed_block, '\n');
+    while (line_it.next()) |raw_line| {
+        const line = std.mem.trimRight(u8, raw_line, "\r");
+        if (paths_list.items.len >= MAX_IMAGE_PAGES) return error.TooManyImagePages;
+        try validateImagePath(line);
+        try paths_list.append(allocator, try allocator.dupe(u8, line));
+    }
+    if (paths_list.items.len == 0) return error.EmptyImagePath;
+    const owned_paths = try paths_list.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_paths) |p| allocator.free(p);
+        allocator.free(owned_paths);
+    }
 
     var caption_opt: ?[]u8 = null;
     errdefer if (caption_opt) |c| allocator.free(c);
@@ -711,7 +754,7 @@ pub fn parseImageRequest(allocator: Allocator, req: []const u8) ParseImageError!
         .edge = edge,
         .size = size,
         .image = .{
-            .path_utf8 = decoded_path,
+            .paths_utf8 = owned_paths,
             .caption_utf8 = caption_opt,
         },
     };
@@ -757,10 +800,51 @@ fn appendXmlEscaped(allocator: Allocator, out: *std.ArrayListUnmanaged(u8), text
     }
 }
 
-/// Build the trusted internal dark-frame XAML host containing an `<Image x:Name="SlotPreviewImage" Stretch="Uniform"/>`
-/// and optional XML-escaped caption header. Never embeds untrusted URIs or attributes in XAML;
-/// the image source is attached separately via `BitmapImage` + `IImage.SetSource`.
-pub fn buildImageFrameXaml(allocator: Allocator, edge: Edge, caption_utf8: ?[]const u8) ![]u8 {
+/// Horizontal chrome subtracted from the slot width so the inner `StackPanel`
+/// fits cleanly at 1.0x zoom without triggering a horizontal scrollbar:
+/// outer padding (20) + outer border (1) + scrollviewer right padding (4) +
+/// subtle scrollbar clearance (11) = 36 DIP.
+pub const IMAGE_CONTENT_INSET_DIP: f64 = 36.0;
+
+/// Compute the base width (DIP) for the `StackPanel` inside the zoomable
+/// `ScrollViewer` so 1.0x zoom fits the slot cleanly and 1.0x–4.0x zoom scales
+/// smoothly without collapsing or expanding to infinite width.
+pub fn computeImageContentWidthDip(edge: Edge, size: SizeSpec, avail_w_dip: f64) f64 {
+    const valid_w = if (std.math.isFinite(avail_w_dip) and avail_w_dip > 0.0)
+        avail_w_dip
+    else
+        FALLBACK_WIDTH_DIP;
+    const slot_w: f64 = switch (edge) {
+        .right => blk: {
+            const track = computeTrackWithRatio(size, valid_w, FALLBACK_WIDTH_DIP, MAX_IMAGE_RATIO);
+            break :blk switch (size) {
+                .auto => track.max_dip,
+                .px => track.value,
+            };
+        },
+        .bottom => valid_w,
+    };
+    return @max(120.0, @floor(slot_w - IMAGE_CONTENT_INSET_DIP));
+}
+
+/// Build the trusted internal dark-frame XAML host containing a native WinUI 3
+/// `ScrollViewer` (`ZoomMode="Enabled"`, `MinZoomFactor="1.0"`, `MaxZoomFactor="4.0"`,
+/// `HorizontalScrollMode="Auto"`, `HorizontalScrollBarVisibility="Auto"`,
+/// `VerticalScrollMode="Auto"`, `VerticalScrollBarVisibility="Auto"`) wrapping a
+/// vertical `StackPanel` (`x:Name="SlotImageStack"`, `Spacing="8"`, `Width="{content_width_dip}"`)
+/// of `<Image x:Name="SlotPreviewImage{i}" Stretch="Uniform"/>` cards, plus an
+/// optional XML-escaped caption header and per-page `i / N` labels when `page_count > 1`.
+/// Never embeds untrusted URIs or attributes in XAML; image sources are attached
+/// separately via `BitmapImage` + `IImage.SetSource`.
+pub fn buildImageFrameXaml(
+    allocator: Allocator,
+    edge: Edge,
+    page_count: usize,
+    content_width_dip: f64,
+    caption_utf8: ?[]const u8,
+) ![]u8 {
+    const count = @max(@as(usize, 1), @min(page_count, MAX_IMAGE_PAGES));
+    const width_px: u32 = @intFromFloat(@max(120.0, @floor(if (std.math.isFinite(content_width_dip)) content_width_dip else 360.0)));
     var out = std.ArrayListUnmanaged(u8){};
     errdefer out.deinit(allocator);
 
@@ -788,22 +872,59 @@ pub fn buildImageFrameXaml(allocator: Allocator, edge: Edge, caption_utf8: ?[]co
                 "<TextBlock FontSize=\"12\" FontWeight=\"SemiBold\" Foreground=\"#E2E8F0\" TextTrimming=\"CharacterEllipsis\" Text=\"",
         );
         try appendXmlEscaped(allocator, &out, std.mem.trim(u8, caption_utf8.?, " \t"));
-        try out.appendSlice(
-            allocator,
-            "\"/></Border>" ++
-                "<Border Grid.Row=\"1\" Background=\"#0B0D13\" BorderBrush=\"#1F2636\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"6\">" ++
-                "<Image x:Name=\"SlotPreviewImage\" Stretch=\"Uniform\" HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" ++
-                "</Border></Grid>",
-        );
-    } else {
-        try out.appendSlice(
-            allocator,
-            "<Border Background=\"#0B0D13\" BorderBrush=\"#1F2636\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"6\">" ++
-                "<Image x:Name=\"SlotPreviewImage\" Stretch=\"Uniform\" HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" ++
-                "</Border>",
-        );
+        try out.appendSlice(allocator, "\"/></Border>");
     }
 
+    try out.appendSlice(allocator, if (has_caption)
+        "<ScrollViewer Grid.Row=\"1\" VerticalScrollBarVisibility=\"Auto\" HorizontalScrollBarVisibility=\"Auto\" " ++
+            "VerticalScrollMode=\"Auto\" HorizontalScrollMode=\"Auto\" " ++
+            "ZoomMode=\"Enabled\" MinZoomFactor=\"1.0\" MaxZoomFactor=\"4.0\" " ++
+            "IsTabStop=\"False\" AllowFocusOnInteraction=\"False\" Padding=\"0,0,4,0\">"
+    else
+        "<ScrollViewer VerticalScrollBarVisibility=\"Auto\" HorizontalScrollBarVisibility=\"Auto\" " ++
+            "VerticalScrollMode=\"Auto\" HorizontalScrollMode=\"Auto\" " ++
+            "ZoomMode=\"Enabled\" MinZoomFactor=\"1.0\" MaxZoomFactor=\"4.0\" " ++
+            "IsTabStop=\"False\" AllowFocusOnInteraction=\"False\" Padding=\"0,0,4,0\">");
+
+    var stack_open_buf: [128]u8 = undefined;
+    const stack_open = std.fmt.bufPrint(
+        &stack_open_buf,
+        "<StackPanel x:Name=\"SlotImageStack\" Orientation=\"Vertical\" Spacing=\"8\" Width=\"{d}\" HorizontalAlignment=\"Left\">",
+        .{width_px},
+    ) catch unreachable;
+    try out.appendSlice(allocator, stack_open);
+
+    for (0..count) |idx| {
+        try out.appendSlice(
+            allocator,
+            "<Border Background=\"#0B0D13\" BorderBrush=\"#1F2636\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"6\">",
+        );
+        var name_buf: [64]u8 = undefined;
+        const img_name = std.fmt.bufPrint(&name_buf, "SlotPreviewImage{d}", .{idx}) catch unreachable;
+        if (count > 1) {
+            var badge_buf: [32]u8 = undefined;
+            const badge = std.fmt.bufPrint(&badge_buf, "{d} / {d}", .{ idx + 1, count }) catch unreachable;
+            try out.appendSlice(allocator, "<StackPanel Orientation=\"Vertical\" Spacing=\"4\">");
+            try out.appendSlice(
+                allocator,
+                "<TextBlock FontSize=\"11\" FontWeight=\"SemiBold\" Foreground=\"#94A3B8\" HorizontalAlignment=\"Right\" Text=\"",
+            );
+            try out.appendSlice(allocator, badge);
+            try out.appendSlice(allocator, "\"/><Image x:Name=\"");
+            try out.appendSlice(allocator, img_name);
+            try out.appendSlice(allocator, "\" Stretch=\"Uniform\" HorizontalAlignment=\"Stretch\"/></StackPanel>");
+        } else {
+            try out.appendSlice(allocator, "<Image x:Name=\"");
+            try out.appendSlice(allocator, img_name);
+            try out.appendSlice(allocator, "\" Stretch=\"Uniform\" HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Center\"/>");
+        }
+        try out.appendSlice(allocator, "</Border>");
+    }
+    try out.appendSlice(allocator, "</StackPanel></ScrollViewer>");
+
+    if (has_caption) {
+        try out.appendSlice(allocator, "</Grid>");
+    }
     try out.appendSlice(allocator, "</Border>");
     return try out.toOwnedSlice(allocator);
 }
@@ -828,6 +949,7 @@ pub fn errorWireMessage(err: anyerror) []const u8 {
         error.ForbiddenElement => "ERR|forbidden_element\n",
         error.EmptyImagePath => "ERR|empty_image_path\n",
         error.ImagePathTooLarge => "ERR|image_path_too_large\n",
+        error.TooManyImagePages => "ERR|too_many_image_pages\n",
         error.ImagePathNotLocal => "ERR|image_path_not_local\n",
         error.ImageTraversalForbidden => "ERR|image_traversal_forbidden\n",
         error.UnsupportedImageExtension => "ERR|unsupported_image_ext\n",
@@ -1058,6 +1180,8 @@ pub const SurfaceSlots = struct {
     bottom_size: ?SizeSpec = null,
     right_max_ratio: f64 = MAX_RATIO,
     bottom_max_ratio: f64 = MAX_RATIO,
+    right_image_stack_fe: ?*com.IFrameworkElement = null,
+    bottom_image_stack_fe: ?*com.IFrameworkElement = null,
     detached: bool = false,
 
     pub fn init(surface_grid: *winrt.IInspectable) !SurfaceSlots {
@@ -1185,13 +1309,15 @@ pub const SurfaceSlots = struct {
                 const loaded: *winrt.IInspectable = @ptrCast(@alignCast(loaded_gen));
                 defer _ = loaded.release();
 
-                try self.attachVisual(slot_insp, loaded, edge, size, MAX_RATIO, avail_w_dip, avail_h_dip);
+                try self.attachVisual(slot_insp, loaded, null, edge, size, MAX_RATIO, false, avail_w_dip, avail_h_dip);
             },
             .image => |img| {
-                const loaded = try buildImageVisual(alloc, xaml_reader, edge, img);
-                defer _ = loaded.release();
+                const content_w = computeImageContentWidthDip(edge, size, avail_w_dip);
+                const built = try buildImageVisual(alloc, xaml_reader, edge, content_w, img);
+                defer _ = built.root.release();
+                errdefer if (built.stack_fe) |fe| fe.release();
 
-                try self.attachVisual(slot_insp, loaded, edge, size, MAX_IMAGE_RATIO, avail_w_dip, avail_h_dip);
+                try self.attachVisual(slot_insp, built.root, built.stack_fe, edge, size, MAX_IMAGE_RATIO, true, avail_w_dip, avail_h_dip);
             },
         }
     }
@@ -1200,13 +1326,23 @@ pub const SurfaceSlots = struct {
         self: *SurfaceSlots,
         slot_insp: *winrt.IInspectable,
         loaded: *winrt.IInspectable,
+        image_stack_fe: ?*com.IFrameworkElement,
         edge: Edge,
         size: SizeSpec,
         max_ratio: f64,
+        allow_scroll_hit_test: bool,
         avail_w_dip: f64,
         avail_h_dip: f64,
     ) !void {
-        enforceReadOnly(loaded);
+        if (allow_scroll_hit_test) {
+            // Enable native ScrollViewer mouse-wheel / Ctrl+wheel zoom / scrollbar
+            // hit-testing while keeping keyboard focus locked out of the preview slot.
+            enforceScrollableReadOnly(slot_insp);
+            enforceScrollableReadOnly(loaded);
+        } else {
+            enforceReadOnly(slot_insp);
+            enforceReadOnly(loaded);
+        }
 
         // Replace children atomically on the UI thread so previous visual tree
         // refcount drops to 0 immediately.
@@ -1221,6 +1357,8 @@ pub const SurfaceSlots = struct {
 
         switch (edge) {
             .right => {
+                if (self.right_image_stack_fe) |old_fe| old_fe.release();
+                self.right_image_stack_fe = image_stack_fe;
                 const track = computeTrackWithRatio(size, avail_w_dip, FALLBACK_WIDTH_DIP, max_ratio);
                 if (self.right_col_def) |col| {
                     col.SetMaxWidth(track.max_dip) catch {};
@@ -1234,6 +1372,8 @@ pub const SurfaceSlots = struct {
                 self.right_max_ratio = max_ratio;
             },
             .bottom => {
+                if (self.bottom_image_stack_fe) |old_fe| old_fe.release();
+                self.bottom_image_stack_fe = image_stack_fe;
                 const track = computeTrackWithRatio(size, avail_h_dip, FALLBACK_HEIGHT_DIP, max_ratio);
                 if (self.bottom_row_def) |row| {
                     row.SetMaxHeight(track.max_dip) catch {};
@@ -1261,6 +1401,7 @@ pub const SurfaceSlots = struct {
         } orelse return;
 
         clearPanelChildren(slot_insp);
+        enforceReadOnly(slot_insp);
 
         if (slot_insp.queryInterface(com.IUIElement)) |ui| {
             defer ui.release();
@@ -1269,6 +1410,10 @@ pub const SurfaceSlots = struct {
 
         switch (edge) {
             .right => {
+                if (self.right_image_stack_fe) |fe| {
+                    fe.release();
+                    self.right_image_stack_fe = null;
+                }
                 if (self.right_col_def) |col| {
                     col.SetWidth(.{ .Value = 0.0, .GridUnitType = com.GridUnitType.Pixel }) catch {};
                     col.SetMaxWidth(0.0) catch {};
@@ -1281,6 +1426,10 @@ pub const SurfaceSlots = struct {
                 self.right_max_ratio = MAX_RATIO;
             },
             .bottom => {
+                if (self.bottom_image_stack_fe) |fe| {
+                    fe.release();
+                    self.bottom_image_stack_fe = null;
+                }
                 if (self.bottom_row_def) |row| {
                     row.SetHeight(.{ .Value = 0.0, .GridUnitType = com.GridUnitType.Pixel }) catch {};
                     row.SetMaxHeight(0.0) catch {};
@@ -1310,6 +1459,9 @@ pub const SurfaceSlots = struct {
                     fe.SetMaxWidth(track.max_dip) catch {};
                 } else |_| {}
             }
+            if (self.right_image_stack_fe) |stack_fe| {
+                stack_fe.SetWidth(computeImageContentWidthDip(.right, sz, avail_w_dip)) catch {};
+            }
         }
         if (self.bottom_size) |sz| {
             const track = computeTrackWithRatio(sz, avail_h_dip, FALLBACK_HEIGHT_DIP, self.bottom_max_ratio);
@@ -1322,6 +1474,9 @@ pub const SurfaceSlots = struct {
                     defer fe.release();
                     fe.SetMaxHeight(track.max_dip) catch {};
                 } else |_| {}
+            }
+            if (self.bottom_image_stack_fe) |stack_fe| {
+                stack_fe.SetWidth(computeImageContentWidthDip(.bottom, sz, avail_w_dip)) catch {};
             }
         }
     }
@@ -1341,6 +1496,14 @@ pub const SurfaceSlots = struct {
 
     /// Release all COM references. Safe to call after `detachOnUiThread()`.
     pub fn deinit(self: *SurfaceSlots) void {
+        if (self.right_image_stack_fe) |fe| {
+            fe.release();
+            self.right_image_stack_fe = null;
+        }
+        if (self.bottom_image_stack_fe) |fe| {
+            fe.release();
+            self.bottom_image_stack_fe = null;
+        }
         if (self.right_slot) |s| {
             _ = s.release();
             self.right_slot = null;
@@ -1366,14 +1529,22 @@ pub const SurfaceSlots = struct {
     }
 };
 
+const BuiltImageVisual = struct {
+    root: *winrt.IInspectable,
+    stack_fe: ?*com.IFrameworkElement,
+};
+
 fn buildImageVisual(
     alloc: Allocator,
     xaml_reader: *com.IXamlReaderStatics,
     edge: Edge,
+    content_width_dip: f64,
     img: ImagePayload,
-) !*winrt.IInspectable {
-    // Build trusted frame XAML (no untrusted URI in XAML markup) and load it.
-    const frame_xaml = try buildImageFrameXaml(alloc, edge, img.caption_utf8);
+) !BuiltImageVisual {
+    if (img.paths_utf8.len == 0) return error.EmptyImagePath;
+
+    // Build trusted ScrollViewer + StackPanel frame XAML (no untrusted URI in XAML markup) and load it.
+    const frame_xaml = try buildImageFrameXaml(alloc, edge, img.paths_utf8.len, content_width_dip, img.caption_utf8);
     defer alloc.free(frame_xaml);
 
     const frame_hstr = try winrt.hstringRuntime(alloc, frame_xaml);
@@ -1386,47 +1557,61 @@ fn buildImageVisual(
     const frame_fe = try frame_insp.queryInterface(com.IFrameworkElement);
     defer frame_fe.release();
 
-    const img_name_hstr = try winrt.hstring("SlotPreviewImage");
-    defer winrt.deleteHString(img_name_hstr);
-    const img_insp_gen = try frame_fe.FindName(img_name_hstr);
-    const img_insp: *winrt.IInspectable = @ptrCast(@alignCast(img_insp_gen));
-    defer _ = img_insp.release();
-
-    const image_ctrl = try img_insp.queryInterface(com.IImage);
-    defer image_ctrl.release();
-    image_ctrl.SetStretch(com.Stretch.Uniform) catch {};
-
-    // Create Windows.Foundation.Uri from percent-encoded local file:/// URI.
-    const file_uri = try localPathToFileUri(alloc, img.path_utf8);
-    defer alloc.free(file_uri);
+    var stack_fe_opt: ?*com.IFrameworkElement = null;
+    errdefer if (stack_fe_opt) |fe| fe.release();
+    if (winrt.hstring("SlotImageStack")) |stack_name_hstr| {
+        defer winrt.deleteHString(stack_name_hstr);
+        if (frame_fe.FindName(stack_name_hstr)) |stack_gen| {
+            const stack_insp: *winrt.IInspectable = @ptrCast(@alignCast(stack_gen));
+            defer _ = stack_insp.release();
+            stack_fe_opt = stack_insp.queryInterface(com.IFrameworkElement) catch null;
+        } else |_| {}
+    } else |_| {}
 
     const uri_class = try winrt.hstring("Windows.Foundation.Uri");
     defer winrt.deleteHString(uri_class);
     const uri_factory = try winrt.getActivationFactory(com.IUriRuntimeClassFactory, uri_class);
     defer uri_factory.release();
 
-    const uri_hstr = try winrt.hstringRuntime(alloc, file_uri);
-    defer winrt.deleteHString(uri_hstr);
-    const uri = try uri_factory.CreateUri(uri_hstr);
-    defer uri.release();
-
-    // Activate BitmapImage, disable WinUI image cache so overwritten files reload,
-    // bind UriSource, and QI to IImageSource before calling Image.SetSource.
     const bmp_class = try winrt.hstring("Microsoft.UI.Xaml.Media.Imaging.BitmapImage");
     defer winrt.deleteHString(bmp_class);
-    const bmp_insp = try winrt.activateInstance(bmp_class);
-    defer _ = bmp_insp.release();
 
-    const bmp = try bmp_insp.queryInterface(com.IBitmapImage);
-    defer bmp.release();
-    bmp.SetCreateOptions(com.BitmapCreateOptions.IgnoreImageCache) catch {};
-    try bmp.SetUriSource(@ptrCast(uri));
+    for (img.paths_utf8, 0..) |path_utf8, idx| {
+        var name_buf: [64]u8 = undefined;
+        const img_name = std.fmt.bufPrint(&name_buf, "SlotPreviewImage{d}", .{idx}) catch unreachable;
+        const img_name_hstr = try winrt.hstringRuntime(alloc, img_name);
+        defer winrt.deleteHString(img_name_hstr);
 
-    const img_source = try bmp_insp.queryInterface(com.IImageSource);
-    defer img_source.release();
-    try image_ctrl.SetSource(@ptrCast(img_source));
+        const img_insp_gen = try frame_fe.FindName(img_name_hstr);
+        const img_insp: *winrt.IInspectable = @ptrCast(@alignCast(img_insp_gen));
+        defer _ = img_insp.release();
 
-    return frame_insp;
+        const image_ctrl = try img_insp.queryInterface(com.IImage);
+        defer image_ctrl.release();
+        image_ctrl.SetStretch(com.Stretch.Uniform) catch {};
+
+        const file_uri = try localPathToFileUri(alloc, path_utf8);
+        defer alloc.free(file_uri);
+
+        const uri_hstr = try winrt.hstringRuntime(alloc, file_uri);
+        defer winrt.deleteHString(uri_hstr);
+        const uri = try uri_factory.CreateUri(uri_hstr);
+        defer uri.release();
+
+        const bmp_insp = try winrt.activateInstance(bmp_class);
+        defer _ = bmp_insp.release();
+
+        const bmp = try bmp_insp.queryInterface(com.IBitmapImage);
+        defer bmp.release();
+        bmp.SetCreateOptions(com.BitmapCreateOptions.IgnoreImageCache) catch {};
+        try bmp.SetUriSource(@ptrCast(uri));
+
+        const img_source = try bmp_insp.queryInterface(com.IImageSource);
+        defer img_source.release();
+        try image_ctrl.SetSource(@ptrCast(img_source));
+    }
+
+    return .{ .root = frame_insp, .stack_fe = stack_fe_opt };
 }
 
 fn clearPanelChildren(insp: *winrt.IInspectable) void {
@@ -1464,6 +1649,20 @@ fn enforceReadOnly(insp: *winrt.IInspectable) void {
         defer ui.release();
         ui.SetIsTabStop(false) catch {};
         ui.SetIsHitTestVisible(false) catch {};
+    } else |_| {}
+    if (insp.queryInterface(com.IFrameworkElement)) |fe| {
+        defer fe.release();
+        fe.SetAllowFocusOnInteraction(false) catch {};
+    } else |_| {}
+}
+
+/// Allow mouse-wheel / scrollbar hit-testing inside the native `ScrollViewer`
+/// while still keeping keyboard focus strictly on the terminal surface.
+fn enforceScrollableReadOnly(insp: *winrt.IInspectable) void {
+    if (insp.queryInterface(com.IUIElement)) |ui| {
+        defer ui.release();
+        ui.SetIsTabStop(false) catch {};
+        ui.SetIsHitTestVisible(true) catch {};
     } else |_| {}
     if (insp.queryInterface(com.IFrameworkElement)) |fe| {
         defer fe.release();
@@ -1643,13 +1842,18 @@ test "PendingQueue coalesces by (tab_id, edge) without leaking superseded payloa
 
     try q.upsert(testing.allocator, 1, .right, .{ .px = 200 }, .{ .xaml = try testing.allocator.dupe(u8, "<Grid/>") });
     try q.upsert(testing.allocator, 1, .right, .{ .px = 260 }, .{ .xaml = try testing.allocator.dupe(u8, "<Border/>") });
+    var paths_a = try testing.allocator.alloc([]u8, 1);
+    paths_a[0] = try testing.allocator.dupe(u8, "C:\\tmp\\a.png");
     try q.upsert(testing.allocator, 1, .bottom, .{ .px = 80 }, .{ .image = .{
-        .path_utf8 = try testing.allocator.dupe(u8, "C:\\tmp\\a.png"),
+        .paths_utf8 = paths_a,
         .caption_utf8 = try testing.allocator.dupe(u8, "first"),
     } });
-    // Overwrite bottom image with a newer image; old path & caption must be freed cleanly.
+    // Overwrite bottom image with a multi-page image; old paths & caption must be freed cleanly.
+    var paths_b = try testing.allocator.alloc([]u8, 2);
+    paths_b[0] = try testing.allocator.dupe(u8, "C:\\tmp\\b1.png");
+    paths_b[1] = try testing.allocator.dupe(u8, "C:\\tmp\\b2.png");
     try q.upsert(testing.allocator, 1, .bottom, .{ .px = 120 }, .{ .image = .{
-        .path_utf8 = try testing.allocator.dupe(u8, "C:\\tmp\\b.png"),
+        .paths_utf8 = paths_b,
         .caption_utf8 = null,
     } });
     try q.upsert(testing.allocator, 2, .right, .auto, .clear);
@@ -1669,7 +1873,9 @@ test "PendingQueue coalesces by (tab_id, edge) without leaking superseded payloa
 
     try testing.expectEqual(@as(u64, 1), drained.items[1].tab_id);
     try testing.expectEqual(Edge.bottom, drained.items[1].edge);
-    try testing.expectEqualStrings("C:\\tmp\\b.png", drained.items[1].payload.image.path_utf8);
+    try testing.expectEqual(@as(usize, 2), drained.items[1].payload.image.paths_utf8.len);
+    try testing.expectEqualStrings("C:\\tmp\\b1.png", drained.items[1].payload.image.paths_utf8[0]);
+    try testing.expectEqualStrings("C:\\tmp\\b2.png", drained.items[1].payload.image.paths_utf8[1]);
     try testing.expect(drained.items[1].payload.image.caption_utf8 == null);
 
     try testing.expectEqual(@as(u64, 2), drained.items[2].tab_id);
@@ -1732,8 +1938,44 @@ test "parseImageRequest parses base64 path, optional caption, and clear variants
     try testing.expectEqualStrings("id=t_001", parsed.tab_selector);
     try testing.expectEqual(Edge.right, parsed.edge);
     try testing.expectEqual(SizeSpec{ .px = 560 }, parsed.size);
-    try testing.expectEqualStrings(path, parsed.image.?.path_utf8);
+    try testing.expectEqual(@as(usize, 1), parsed.image.?.paths_utf8.len);
+    try testing.expectEqualStrings(path, parsed.image.?.paths_utf8[0]);
     try testing.expectEqualStrings(cap, parsed.image.?.caption_utf8.?);
+
+    // Multi-page newline-separated paths (backward-compatible single field).
+    const multi_paths = "C:\\work\\p1.png\nC:\\work\\p2.jpg\r\nC:\\work\\p3.webp\n";
+    var multi_b64: [256]u8 = undefined;
+    const m_enc = std.base64.standard.Encoder.encode(&multi_b64, multi_paths);
+    const req_multi = try std.fmt.allocPrint(testing.allocator, "SET_TAB_IMAGE|0|right|560|{s}", .{m_enc});
+    defer testing.allocator.free(req_multi);
+    var parsed_multi = try parseImageRequest(testing.allocator, req_multi);
+    defer parsed_multi.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), parsed_multi.image.?.paths_utf8.len);
+    try testing.expectEqualStrings("C:\\work\\p1.png", parsed_multi.image.?.paths_utf8[0]);
+    try testing.expectEqualStrings("C:\\work\\p2.jpg", parsed_multi.image.?.paths_utf8[1]);
+    try testing.expectEqualStrings("C:\\work\\p3.webp", parsed_multi.image.?.paths_utf8[2]);
+
+    // Reject if ANY line in a multi-page list is invalid (URI / UNC / non-image).
+    const poisoned = "C:\\work\\p1.png\nhttps://evil.example/p2.png";
+    var pois_b64: [256]u8 = undefined;
+    const pois_enc = std.base64.standard.Encoder.encode(&pois_b64, poisoned);
+    const req_pois = try std.fmt.allocPrint(testing.allocator, "SET_TAB_IMAGE|0|right|560|{s}", .{pois_enc});
+    defer testing.allocator.free(req_pois);
+    try testing.expectError(error.ImagePathNotLocal, parseImageRequest(testing.allocator, req_pois));
+
+    // Reject > MAX_IMAGE_PAGES (21 lines).
+    var many = std.ArrayListUnmanaged(u8){};
+    defer many.deinit(testing.allocator);
+    for (0..MAX_IMAGE_PAGES + 1) |k| {
+        if (k > 0) try many.append(testing.allocator, '\n');
+        try many.writer(testing.allocator).print("C:\\work\\p{d}.png", .{k});
+    }
+    const many_b64 = try testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(many.items.len));
+    defer testing.allocator.free(many_b64);
+    _ = std.base64.standard.Encoder.encode(many_b64, many.items);
+    const req_many = try std.fmt.allocPrint(testing.allocator, "SET_TAB_IMAGE|0|right|560|{s}", .{many_b64});
+    defer testing.allocator.free(req_many);
+    try testing.expectError(error.TooManyImagePages, parseImageRequest(testing.allocator, req_many));
 
     // Without caption (5 fields).
     const req_nocap = try std.fmt.allocPrint(testing.allocator, "SET_TAB_IMAGE|0|bottom|auto|{s}", .{p_enc});
@@ -1760,14 +2002,42 @@ test "localPathToFileUri percent-encodes spaces, symbols, and UTF-8 bytes" {
     try testing.expectEqualStrings("file:///C:/work/a%20b%231/%E5%9B%B3.png", uri);
 }
 
-test "buildImageFrameXaml escapes XML entities in caption and omits header when null" {
-    const with_cap = try buildImageFrameXaml(testing.allocator, .right, "A <B> & \"C\"");
+test "computeImageContentWidthDip fits slot width cleanly at 1.0x zoom" {
+    // 1120 DIP window, 560 DIP requested (<= 55% = 616) -> 560 - 36 = 524 DIP.
+    try testing.expectEqual(@as(f64, 524.0), computeImageContentWidthDip(.right, .{ .px = 560 }, 1120.0));
+    // 1000 DIP window, 9999 DIP requested (capped to 55% = 550) -> 550 - 36 = 514 DIP.
+    try testing.expectEqual(@as(f64, 514.0), computeImageContentWidthDip(.right, .{ .px = 9999 }, 1000.0));
+    // Bottom slot spans full container width -> 1000 - 36 = 964 DIP.
+    try testing.expectEqual(@as(f64, 964.0), computeImageContentWidthDip(.bottom, .{ .px = 240 }, 1000.0));
+}
+
+test "buildImageFrameXaml builds zoomable ScrollViewer+StackPanel for single and multi-page slots" {
+    const with_cap = try buildImageFrameXaml(testing.allocator, .right, 1, 524.0, "A <B> & \"C\"");
     defer testing.allocator.free(with_cap);
     try testing.expect(std.mem.indexOf(u8, with_cap, "A &lt;B&gt; &amp; &quot;C&quot;") != null);
-    try testing.expect(std.mem.indexOf(u8, with_cap, "x:Name=\"SlotPreviewImage\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "<ScrollViewer") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "VerticalScrollBarVisibility=\"Auto\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "HorizontalScrollBarVisibility=\"Auto\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "VerticalScrollMode=\"Auto\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "HorizontalScrollMode=\"Auto\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "ZoomMode=\"Enabled\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "MinZoomFactor=\"1.0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "MaxZoomFactor=\"4.0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "x:Name=\"SlotImageStack\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "Width=\"524\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "x:Name=\"SlotPreviewImage0\"") != null);
     try testing.expect(std.mem.indexOf(u8, with_cap, "Stretch=\"Uniform\"") != null);
+    // Single page should not emit "1 / 1" page badge.
+    try testing.expect(std.mem.indexOf(u8, with_cap, "1 / 1") == null);
 
-    const no_cap = try buildImageFrameXaml(testing.allocator, .bottom, null);
+    const multi = try buildImageFrameXaml(testing.allocator, .right, 4, 524.0, "県道4橋");
+    defer testing.allocator.free(multi);
+    try testing.expect(std.mem.indexOf(u8, multi, "x:Name=\"SlotPreviewImage0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, multi, "x:Name=\"SlotPreviewImage3\"") != null);
+    try testing.expect(std.mem.indexOf(u8, multi, "Text=\"1 / 4\"") != null);
+    try testing.expect(std.mem.indexOf(u8, multi, "Text=\"4 / 4\"") != null);
+
+    const no_cap = try buildImageFrameXaml(testing.allocator, .bottom, 1, 900.0, null);
     defer testing.allocator.free(no_cap);
     try testing.expect(std.mem.indexOf(u8, no_cap, "<TextBlock") == null);
     try testing.expect(std.mem.indexOf(u8, no_cap, "BorderThickness=\"0,1,0,0\"") != null);

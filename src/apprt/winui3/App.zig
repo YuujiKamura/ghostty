@@ -2849,10 +2849,11 @@ pub fn drainTabSlots(self: *App) void {
                 entry.edge.name(),
                 x.len,
             }),
-            .image => |img| log.info("drainTabSlots: applied tab_id=t_{d:0>3} edge={s} kind=image path={s}", .{
+            .image => |img| log.info("drainTabSlots: applied tab_id=t_{d:0>3} edge={s} kind=image pages={d} first={s}", .{
                 entry.tab_id,
                 entry.edge.name(),
-                img.path_utf8,
+                img.paths_utf8.len,
+                if (img.paths_utf8.len > 0) img.paths_utf8[0] else "",
             }),
             .clear => {},
         }

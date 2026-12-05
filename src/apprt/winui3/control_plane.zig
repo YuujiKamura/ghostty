@@ -1033,7 +1033,7 @@ pub const ControlPlane = struct {
         errdefer parsed.deinit(self.allocator);
 
         if (parsed.image) |img| {
-            tab_slot.checkLocalImageFileExists(img.path_utf8) catch |err| {
+            tab_slot.checkLocalImageFilesExist(img.paths_utf8) catch |err| {
                 parsed.deinit(self.allocator);
                 return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
             };
@@ -1052,6 +1052,7 @@ pub const ControlPlane = struct {
             return allocator.dupe(u8, msg) catch return "ERR|oom\n";
         };
 
+        const page_count: usize = if (parsed.image) |img| img.paths_utf8.len else 0;
         const payload: tab_slot.Payload = if (parsed.image) |img| .{ .image = img } else .clear;
         const kind_name = payload.kindName();
         self.pending_slot_updates.upsert(
@@ -1073,6 +1074,13 @@ pub const ControlPlane = struct {
             0,
             "WM_APP_CONTROL_ACTION",
         );
+        if (page_count > 1) {
+            return std.fmt.allocPrint(
+                allocator,
+                "OK|tab_id=t_{d:0>3}|edge={s}|kind={s}|pages={d}\n",
+                .{ tab_id, parsed.edge.name(), kind_name, page_count },
+            ) catch return "ERR|oom\n";
+        }
         return std.fmt.allocPrint(
             allocator,
             "OK|tab_id=t_{d:0>3}|edge={s}|kind={s}\n",
