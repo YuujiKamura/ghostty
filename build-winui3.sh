@@ -94,7 +94,22 @@ check_prebuilt_stale() {
     local pri_file="$1"
     local xbf_file="$2"
 
-    # Always check XAML source timestamps vs prebuilt XBF — this is the ground truth.
+    # Content hashes are the ground truth when the prebuilt manifest exists:
+    # if every XAML source and prebuilt output matches manifest.json, the
+    # prebuilt assets are current no matter what the file timestamps say.
+    # Timestamps alone are noise after a checkout, and treating them as
+    # "stale" made the auto-heal below overwrite a correct prebuilt with
+    # whatever older XBF happened to be left in xaml/obj/.
+    if [ "$(dirname "$xbf_file")" = "$XAML_PREBUILT" ] && \
+        [ -f "$XAML_PREBUILT/manifest.json" ] && [ -f "$XAML_PREBUILT/manage_manifest.py" ] && \
+        command -v python >/dev/null 2>&1; then
+        if python "$XAML_PREBUILT/manage_manifest.py" --verify >/dev/null 2>&1; then
+            return 1 # Not stale: hashes match the manifest
+        fi
+        return 0 # Stale: a source or prebuilt output differs from the manifest
+    fi
+
+    # No manifest to compare against: fall back to timestamps.
     if find "$XAML_DIR" -maxdepth 1 -type f \( -name "*.xaml" -o -name "*.resw" -o -name "*.csproj" \) -newer "$xbf_file" -print -quit 2>/dev/null | grep -q .; then
         return 0 # Stale: XAML source is newer than XBF
     fi
