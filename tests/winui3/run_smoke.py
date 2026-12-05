@@ -190,6 +190,150 @@ def tail(pipe: str, tab: int) -> str:
     return cp_request(pipe, f"TAIL|200|{tab}")
 
 
+
+# ------------------------------------------------------------------ pixels / touch / UIA
+# Used to exercise the preview splitter and close button without touching the
+# user's mouse: positions come from a PrintWindow capture and UI Automation,
+# input is injected as touch (InjectTouchInput), which leaves the cursor alone.
+
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+user32.GetDC.argtypes = [wt.HWND]
+user32.GetDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
+gdi32.CreateDIBSection.restype = wt.HBITMAP
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wt.HDC]
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+
+GRIP_RGB = (0x3A, 0x43, 0x56)  # tab_slot.zig splitterXaml grip line
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
+                ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                ("biClrImportant", wt.DWORD)]
+
+
+def capture_window(hwnd) -> tuple[int, int, bytes]:
+    """BGRA pixels of the whole window via PrintWindow(PW_RENDERFULLCONTENT)."""
+    w, h = wh(window_rect(hwnd))
+    hdc = user32.GetDC(hwnd)
+    mem = gdi32.CreateCompatibleDC(hdc)
+    bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    bits = ctypes.c_void_p()
+    bmp = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+    old = gdi32.SelectObject(mem, bmp)
+    try:
+        if not user32.PrintWindow(hwnd, mem, 2):
+            raise TestFailure("PrintWindow failed")
+        data = ctypes.string_at(bits, w * h * 4)
+    finally:
+        gdi32.SelectObject(mem, old)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mem)
+        user32.ReleaseDC(hwnd, hdc)
+    return w, h, data
+
+
+def _is_grip(data: bytes, w: int, x: int, y: int, tol: int = 10) -> bool:
+    i = (y * w + x) * 4
+    b, g, r = data[i], data[i + 1], data[i + 2]
+    return abs(r - GRIP_RGB[0]) <= tol and abs(g - GRIP_RGB[1]) <= tol and abs(b - GRIP_RGB[2]) <= tol
+
+
+def find_grip(hwnd, edge: str):
+    """Window-relative pixel coordinate (x or y) of the splitter grip line, or None.
+    Requires a long run of grip-coloured pixels so a stray pixel cannot match."""
+    w, h, data = capture_window(hwnd)
+    if edge == "right":
+        hits = [x for x in range(2, w - 2) if all(_is_grip(data, w, x, y) for y in (int(h * 0.45), int(h * 0.6), int(h * 0.75)))]
+    else:
+        hits = [y for y in range(2, h - 2) if all(_is_grip(data, w, x, y) for x in (int(w * 0.2), int(w * 0.4), int(w * 0.6)))]
+    if not hits:
+        return None
+    return sum(hits) / len(hits)
+
+
+class POINTER_INFO(ctypes.Structure):
+    _fields_ = [("pointerType", wt.DWORD), ("pointerId", wt.UINT), ("frameId", wt.UINT), ("pointerFlags", wt.DWORD),
+                ("sourceDevice", wt.HANDLE), ("hwndTarget", wt.HWND), ("ptPixelLocation", wt.POINT),
+                ("ptHimetricLocation", wt.POINT), ("ptPixelLocationRaw", wt.POINT), ("ptHimetricLocationRaw", wt.POINT),
+                ("dwTime", wt.DWORD), ("historyCount", wt.UINT), ("InputData", ctypes.c_int32), ("dwKeyStates", wt.DWORD),
+                ("PerformanceCount", ctypes.c_uint64), ("ButtonChangeType", ctypes.c_int)]
+
+
+class POINTER_TOUCH_INFO(ctypes.Structure):
+    _fields_ = [("pointerInfo", POINTER_INFO), ("touchFlags", wt.DWORD), ("touchMask", wt.DWORD),
+                ("rcContact", wt.RECT), ("rcContactRaw", wt.RECT), ("orientation", wt.UINT), ("pressure", wt.UINT)]
+
+
+PT_TOUCH = 2
+PF_DOWN, PF_UPDATE, PF_UP = 0x00010000, 0x00020000, 0x00040000
+PF_INRANGE, PF_INCONTACT = 0x00000002, 0x00000004
+_touch_ready = False
+
+
+def _touch(x: int, y: int, flags: int) -> None:
+    global _touch_ready
+    if not _touch_ready:
+        if not user32.InitializeTouchInjection(1, 3):  # TOUCH_FEEDBACK_NONE
+            raise TestFailure(f"InitializeTouchInjection failed ({ctypes.get_last_error()})")
+        _touch_ready = True
+    t = POINTER_TOUCH_INFO()
+    t.pointerInfo.pointerType = PT_TOUCH
+    t.pointerInfo.pointerId = 0
+    t.pointerInfo.pointerFlags = flags
+    t.pointerInfo.ptPixelLocation = wt.POINT(x, y)
+    t.touchMask = 0x7  # contact area | orientation | pressure
+    t.rcContact = wt.RECT(x - 2, y - 2, x + 2, y + 2)
+    t.orientation = 90
+    t.pressure = 32000
+    if not user32.InjectTouchInput(1, ctypes.byref(t)):
+        raise TestFailure(f"InjectTouchInput failed ({ctypes.get_last_error()}) at {x},{y}")
+
+
+def touch_tap(x: int, y: int) -> None:
+    _touch(x, y, PF_DOWN | PF_INRANGE | PF_INCONTACT)
+    time.sleep(0.05)
+    _touch(x, y, PF_UP)
+
+
+def touch_drag(x0: int, y0: int, x1: int, y1: int, steps: int = 12) -> None:
+    _touch(x0, y0, PF_DOWN | PF_INRANGE | PF_INCONTACT)
+    time.sleep(0.05)
+    for i in range(1, steps + 1):
+        x = round(x0 + (x1 - x0) * i / steps)
+        y = round(y0 + (y1 - y0) * i / steps)
+        _touch(x, y, PF_UPDATE | PF_INRANGE | PF_INCONTACT)
+        time.sleep(0.02)
+    time.sleep(0.05)
+    _touch(x1, y1, PF_UP)
+
+
+def uia_find_by_name(hwnd, name: str):
+    """Screen RECT of the first visible UIA element under hwnd whose Name is `name`, or None."""
+    try:
+        import comtypes.client as cc
+        cc.GetModule("UIAutomationCore.dll")
+        from comtypes.gen.UIAutomationClient import CUIAutomation, IUIAutomation
+    except ImportError as e:  # pragma: no cover - environment
+        raise TestFailure(f"comtypes is required for UIA lookups: {e}")
+    uia = cc.CreateObject(CUIAutomation, interface=IUIAutomation)
+    root = uia.ElementFromHandle(hwnd)
+    found = root.FindAll(4, uia.CreatePropertyCondition(30005, name))  # TreeScope_Descendants, UIA_NamePropertyId
+    for i in range(found.Length):
+        r = found.GetElement(i).CurrentBoundingRectangle
+        if r.right > r.left and r.bottom > r.top:
+            return r
+    return None
+
 # ------------------------------------------------------------------ fixtures
 
 def write_png(path: Path, w: int, h: int, rgb: tuple[int, int, int]) -> None:
@@ -532,6 +676,74 @@ class Suite:
         time.sleep(0.5)
         check(self.alive(), "process alive after label/accent")
 
+    # -- slot chrome: close button + drag splitter (touch-injected, no mouse)
+    def _show_slot(self, tab: int, edge: str, kind: str) -> None:
+        before = self._applied_count()
+        if kind == "image":
+            req = f"SET_TAB_IMAGE|{tab}|{edge}|auto|{b64(chr(10).join(self._pages(2)))}|{b64('chrome test')}"
+        else:
+            xaml = '<TextBlock xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Text="chrome test"/>'
+            req = f"SET_TAB_SLOT|{tab}|{edge}|300|{b64(xaml)}"
+        resp = cp_request(self.pipe, req).strip()
+        check(resp.startswith("OK|"), f"show {kind} on {edge}: {resp}")
+        wait_for(lambda: self._applied_count() > before, 5, f"{kind} {edge} applied")
+        time.sleep(0.8)  # layout + image decode
+
+    def _grip(self, edge: str):
+        return wait_for(lambda: find_grip(self.hwnd, edge), 4, f"{edge} splitter grip on screen")
+
+    def t_slot_chrome_matrix(self):
+        self.ensure_session()
+        _, active = list_tabs(self.pipe)
+        # Touch lands on whatever window is on top, so put the test window there
+        # without activating it; it is restored to not-topmost afterwards.
+        HWND_TOPMOST, HWND_NOTOPMOST = wt.HWND(-1), wt.HWND(-2)
+        SWP = 0x0001 | 0x0002 | 0x0010 | 0x0040  # NOSIZE|NOMOVE|NOACTIVATE|SHOWWINDOW
+        user32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+        user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP)
+        scale = user32.GetDpiForWindow(self.hwnd) / 96.0
+        try:
+            n = 0
+            for edge, kind, action in itertools.product(["right", "bottom"], ["image", "xaml"], ["close", "grow", "shrink"]):
+                label = f"chrome edge={edge} kind={kind} action={action}"
+                for e in ("right", "bottom"):
+                    cp_request(self.pipe, f"SET_TAB_IMAGE|{active}|{e}|0|clear")
+                time.sleep(0.3)
+                self._show_slot(active, edge, kind)
+                wr = window_rect(self.hwnd)
+                if action == "close":
+                    closes_before = self.log_text().count(f"closed by user edge={edge}")
+                    r = wait_for(lambda: uia_find_by_name(self.hwnd, ""), 4, "close glyph via UIA")
+                    touch_tap((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+                    wait_for(lambda: self.log_text().count(f"closed by user edge={edge}") > closes_before, 4, f"{label}: close logged")
+                    time.sleep(0.4)
+                    check(find_grip(self.hwnd, edge) is None, f"{label}: slot gone from screen")
+                else:
+                    g0 = self._grip(edge)
+                    delta_dip = 120 if action == "grow" else -80
+                    d = int(delta_dip * scale)
+                    resized_before = self.log_text().count(f"user resized edge={edge}")
+                    if edge == "right":
+                        x0, y0 = wr.left + int(g0), (wr.top + wr.bottom) // 2
+                        touch_drag(x0, y0, x0 - d, y0)
+                    else:
+                        x0, y0 = (wr.left + wr.right) // 2, wr.top + int(g0)
+                        touch_drag(x0, y0, x0, y0 - d)
+                    wait_for(lambda: self.log_text().count(f"user resized edge={edge}") > resized_before, 4, f"{label}: resize logged")
+                    time.sleep(0.4)
+                    g1 = self._grip(edge)
+                    moved = g0 - g1
+                    check_range(moved, d - 8 * scale, d + 8 * scale, f"{label}: splitter followed the drag ({g0:.0f}->{g1:.0f}px)")
+                    # The next preview on this edge opens at the size the user picked.
+                    self._show_slot(active, edge, kind)
+                    g2 = self._grip(edge)
+                    check_range(g2, g1 - 3, g1 + 3, f"{label}: next preview keeps the dragged size")
+                check(self.alive(), f"{label}: process alive")
+                n += 1
+            print(f"  chrome matrix: {n} combinations")
+        finally:
+            user32.SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP)
+
     def t_capture_preview(self):
         """Leave a 3-page preview up for visual review (use --keep-open)."""
         self.ensure_session()
@@ -554,6 +766,7 @@ class Suite:
             self.run("tabslot-image-errors", self.t_tab_image_errors, attempts=1)
             self.run("tabslot-xaml", self.t_tab_slot_xaml, attempts=1)
             self.run("tabslot-label-accent", self.t_tab_label_accent, attempts=1)
+            self.run("tabslot-chrome-matrix", self.t_slot_chrome_matrix, attempts=1)
             self.run("tabslot-capture-preview", self.t_capture_preview, attempts=1)
         finally:
             if self.args.keep_open:

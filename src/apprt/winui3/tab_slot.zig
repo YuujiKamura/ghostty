@@ -44,6 +44,26 @@ pub const MAX_PENDING_SLOTS: usize = 64;
 /// Fallback container dimensions (DIP) when actual layout size is not yet known.
 pub const FALLBACK_WIDTH_DIP: f64 = 800.0;
 pub const FALLBACK_HEIGHT_DIP: f64 = 600.0;
+/// Maximum fraction of the container a slot may occupy after the user drags
+/// its splitter (85%), so the terminal never disappears completely.
+pub const USER_MAX_RATIO: f64 = 0.85;
+/// Smallest slot extent (DIP) the user can drag the splitter down to.
+pub const MIN_USER_SLOT_DIP: f64 = 160.0;
+
+/// Slot extent (DIP) after the user drags the splitter to `pointer_pos`, where
+/// `pointer_pos` is measured from the left (right slot) or top (bottom slot)
+/// of the outer grid whose width/height is `outer_extent`. The slot hugs the
+/// far edge, so its extent is the distance from the pointer to that edge,
+/// clamped to [MIN_USER_SLOT_DIP, USER_MAX_RATIO * outer_extent]. Returns null
+/// while the outer grid has no usable size yet.
+pub fn computeUserSlotExtent(outer_extent: f64, pointer_pos: f64) ?f64 {
+    if (!std.math.isFinite(outer_extent) or outer_extent <= 0.0) return null;
+    if (!std.math.isFinite(pointer_pos)) return null;
+    const max_extent = @floor(outer_extent * USER_MAX_RATIO);
+    const min_extent = @min(MIN_USER_SLOT_DIP, max_extent);
+    const raw = outer_extent - pointer_pos;
+    return @floor(@min(@max(raw, min_extent), max_extent));
+}
 
 pub const Edge = enum(u8) {
     right = 0,
@@ -810,13 +830,19 @@ pub const IMAGE_CONTENT_INSET_DIP: f64 = 36.0;
 /// `ScrollViewer` so 1.0x zoom fits the slot cleanly and 1.0x–4.0x zoom scales
 /// smoothly without collapsing or expanding to infinite width.
 pub fn computeImageContentWidthDip(edge: Edge, size: SizeSpec, avail_w_dip: f64) f64 {
+    return computeImageContentWidthDipWithRatio(edge, size, avail_w_dip, MAX_IMAGE_RATIO);
+}
+
+/// Same as `computeImageContentWidthDip` but with an explicit width cap, used
+/// once the user has dragged the splitter past the default 55% image cap.
+pub fn computeImageContentWidthDipWithRatio(edge: Edge, size: SizeSpec, avail_w_dip: f64, max_ratio: f64) f64 {
     const valid_w = if (std.math.isFinite(avail_w_dip) and avail_w_dip > 0.0)
         avail_w_dip
     else
         FALLBACK_WIDTH_DIP;
     const slot_w: f64 = switch (edge) {
         .right => blk: {
-            const track = computeTrackWithRatio(size, valid_w, FALLBACK_WIDTH_DIP, MAX_IMAGE_RATIO);
+            const track = computeTrackWithRatio(size, valid_w, FALLBACK_WIDTH_DIP, max_ratio);
             break :blk switch (size) {
                 .auto => track.max_dip,
                 .px => track.value,
@@ -868,7 +894,7 @@ pub fn buildImageFrameXaml(
             allocator,
             "<Grid RowSpacing=\"8\">" ++
                 "<Grid.RowDefinitions><RowDefinition Height=\"Auto\"/><RowDefinition Height=\"*\"/></Grid.RowDefinitions>" ++
-                "<Border Grid.Row=\"0\" Background=\"#181D2B\" BorderBrush=\"#2A3347\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"10,6\">" ++
+                "<Border Grid.Row=\"0\" Background=\"#181D2B\" BorderBrush=\"#2A3347\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"10,6,36,6\">" ++
                 "<TextBlock FontSize=\"12\" FontWeight=\"SemiBold\" Foreground=\"#E2E8F0\" TextTrimming=\"CharacterEllipsis\" Text=\"",
         );
         try appendXmlEscaped(allocator, &out, std.mem.trim(u8, caption_utf8.?, " \t"));
@@ -1165,8 +1191,197 @@ pub const PendingQueue = struct {
 };
 
 // ---------------------------------------------------------------------------
-// WinUI 3 XAML Islands slot container (UI STA thread only)
+// Slot chrome: drag splitter + close button (trusted, internal XAML)
 // ---------------------------------------------------------------------------
+
+/// Thickness (DIP) of the invisible hit area of the drag splitter.
+pub const SPLITTER_HIT_DIP: f64 = 8.0;
+/// AutomationId of the close button, so UIA tests can find it.
+pub const CLOSE_BUTTON_AUTOMATION_ID = "TabSlotCloseButton";
+/// AutomationId of the drag splitter, so UIA tests can find it.
+pub const SPLITTER_AUTOMATION_ID = "TabSlotSplitter";
+
+/// XAML for the drag splitter on the inner edge of a slot: a transparent
+/// (but hit-testable) 8 DIP strip with a 2 DIP visible grip line in the middle.
+/// Right slot: vertical strip on its left edge. Bottom slot: horizontal strip on its top edge.
+pub fn splitterXaml(edge: Edge) []const u8 {
+    const xmlns = "xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" ";
+    return switch (edge) {
+        .right => "<Grid " ++ xmlns ++
+            "AutomationProperties.AutomationId=\"" ++ SPLITTER_AUTOMATION_ID ++ "\" AutomationProperties.Name=\"Resize preview\" " ++
+            "Width=\"8\" HorizontalAlignment=\"Left\" VerticalAlignment=\"Stretch\" Background=\"#01000000\">" ++
+            "<Border Width=\"2\" HorizontalAlignment=\"Center\" VerticalAlignment=\"Stretch\" Background=\"#3A4356\" IsHitTestVisible=\"False\"/></Grid>",
+        .bottom => "<Grid " ++ xmlns ++
+            "AutomationProperties.AutomationId=\"" ++ SPLITTER_AUTOMATION_ID ++ "\" AutomationProperties.Name=\"Resize preview\" " ++
+            "Height=\"8\" HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Top\" Background=\"#01000000\">" ++
+            "<Border Height=\"2\" HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Center\" Background=\"#3A4356\" IsHitTestVisible=\"False\"/></Grid>",
+    };
+}
+
+/// XAML for the close button in the top-right corner of a slot, aligned with
+/// the caption row of image previews (frame padding 10 + caption height ~30).
+pub fn closeButtonXaml() []const u8 {
+    return "<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" " ++
+        "AutomationProperties.AutomationId=\"" ++ CLOSE_BUTTON_AUTOMATION_ID ++ "\" AutomationProperties.Name=\"Close preview\" " ++
+        "Width=\"26\" Height=\"26\" CornerRadius=\"4\" HorizontalAlignment=\"Right\" VerticalAlignment=\"Top\" " ++
+        "Margin=\"0,12,14,0\" Background=\"#01000000\">" ++
+        "<TextBlock Text=\"&#xE711;\" FontFamily=\"Segoe Fluent Icons,Segoe MDL2 Assets\" FontSize=\"10\" " ++
+        "Foreground=\"#CBD5E1\" HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\" IsHitTestVisible=\"False\"/></Grid>";
+}
+
+/// Per-edge interactive chrome. Lives inside `SurfaceSlots`, which lives inside
+/// the heap-allocated Surface, so the pointer handed to XAML delegates stays valid.
+pub const SlotChrome = struct {
+    edge: Edge,
+    slots: ?*SurfaceSlots = null,
+    splitter: ?*winrt.IInspectable = null,
+    splitter_panel: ?*com.IPanel = null,
+    close: ?*winrt.IInspectable = null,
+    close_panel: ?*com.IPanel = null,
+    dragging: bool = false,
+    /// Extent (DIP) chosen by dragging the splitter. Kept across previews and
+    /// clears so the next preview opens at the size the user picked.
+    user_extent: ?f64 = null,
+
+    fn deinit(self: *SlotChrome) void {
+        if (self.splitter_panel) |p| p.release();
+        if (self.close_panel) |p| p.release();
+        if (self.splitter) |s| _ = s.release();
+        if (self.close) |c| _ = c.release();
+        self.splitter_panel = null;
+        self.close_panel = null;
+        self.splitter = null;
+        self.close = null;
+        self.dragging = false;
+    }
+};
+
+const ChromePointerDelegate = gen.PointerEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
+const ChromeTappedDelegate = gen.TappedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
+
+fn makeBrush(color: gen.Color) ?*gen.ISolidColorBrush {
+    const class = winrt.hstring("Microsoft.UI.Xaml.Media.SolidColorBrush") catch return null;
+    defer winrt.deleteHString(class);
+    const insp = winrt.activateInstance(class) catch return null;
+    defer _ = insp.release();
+    const brush = insp.queryInterface(gen.ISolidColorBrush) catch return null;
+    brush.SetColor(color) catch {
+        brush.release();
+        return null;
+    };
+    return brush;
+}
+
+fn setPanelBackground(panel: ?*com.IPanel, color: gen.Color) void {
+    const p = panel orelse return;
+    const brush = makeBrush(color) orelse return;
+    defer brush.release();
+    p.SetBackground(@ptrCast(brush)) catch {};
+}
+
+const CHROME_IDLE = gen.Color{ .A = 1, .R = 0, .G = 0, .B = 0 }; // transparent but hit-testable
+const SPLITTER_HOVER = gen.Color{ .A = 90, .R = 0x60, .G = 0x7D, .B = 0xB0 };
+const CLOSE_HOVER = gen.Color{ .A = 255, .R = 0xC4, .G = 0x2B, .B = 0x1C };
+
+fn onSplitterPressed(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    const ea: *com.IPointerRoutedEventArgs = @ptrCast(@alignCast(args orelse return));
+    const splitter = chrome.splitter orelse return;
+    chrome.dragging = true;
+    if (splitter.queryInterface(com.IUIElement)) |ue| {
+        defer ue.release();
+        if (ea.Pointer()) |ptr| {
+            defer ptr.release();
+            _ = ue.CapturePointer(@ptrCast(ptr)) catch {};
+        } else |_| {}
+    } else |_| {}
+    ea.SetHandled(true) catch {};
+}
+
+fn onSplitterMoved(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    if (!chrome.dragging) return;
+    const ea: *com.IPointerRoutedEventArgs = @ptrCast(@alignCast(args orelse return));
+    const slots = chrome.slots orelse return;
+    const outer = slots.outer_grid orelse return;
+    const outer_ue = outer.queryInterface(com.IUIElement) catch return;
+    defer outer_ue.release();
+    const outer_fe = outer.queryInterface(com.IFrameworkElement) catch return;
+    defer outer_fe.release();
+    const point = ea.getCurrentPoint(@ptrCast(outer_ue)) catch return;
+    defer point.release();
+    const pos = point.Position() catch return;
+    const extent = switch (chrome.edge) {
+        .right => computeUserSlotExtent(outer_fe.ActualWidth() catch return, pos.X),
+        .bottom => computeUserSlotExtent(outer_fe.ActualHeight() catch return, pos.Y),
+    } orelse return;
+    slots.applyUserExtent(chrome.edge, extent);
+    ea.SetHandled(true) catch {};
+}
+
+fn endSplitterDrag(chrome: *SlotChrome, args: ?*anyopaque) void {
+    if (!chrome.dragging) return;
+    chrome.dragging = false;
+    const ea: *com.IPointerRoutedEventArgs = @ptrCast(@alignCast(args orelse return));
+    if (chrome.splitter) |splitter| {
+        if (splitter.queryInterface(com.IUIElement)) |ue| {
+            defer ue.release();
+            if (ea.Pointer()) |ptr| {
+                defer ptr.release();
+                ue.ReleasePointerCapture(@ptrCast(ptr)) catch {};
+            } else |_| {}
+        } else |_| {}
+    }
+    if (chrome.user_extent) |e| log.info("tab_slot: user resized edge={s} extent={d:.0}", .{ chrome.edge.name(), e });
+    ea.SetHandled(true) catch {};
+}
+
+fn onSplitterReleased(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    endSplitterDrag(chrome, args);
+}
+
+fn onSplitterCaptureLost(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    chrome.dragging = false;
+}
+
+fn onSplitterEntered(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    setPanelBackground(chrome.splitter_panel, SPLITTER_HOVER);
+}
+
+fn onSplitterExited(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    if (!chrome.dragging) setPanelBackground(chrome.splitter_panel, CHROME_IDLE);
+}
+
+fn onCloseTapped(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    const slots = chrome.slots orelse return;
+    setPanelBackground(chrome.close_panel, CHROME_IDLE);
+    slots.clearSlot(chrome.edge);
+    log.info("tab_slot: closed by user edge={s}", .{chrome.edge.name()});
+}
+
+fn onCloseEntered(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    setPanelBackground(chrome.close_panel, CLOSE_HOVER);
+}
+
+fn onCloseExited(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    setPanelBackground(chrome.close_panel, CHROME_IDLE);
+}
+
+fn addPointerHandler(
+    ue: *com.IUIElement,
+    comptime which: enum { pressed, moved, released, capture_lost, entered, exited },
+    chrome: *SlotChrome,
+    cb: *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void,
+) !void {
+    const d = try ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, cb, &com.IID_PointerEventHandler);
+    defer d.release();
+    _ = switch (which) {
+        .pressed => try ue.AddPointerPressed(d.comPtr()),
+        .moved => try ue.AddPointerMoved(d.comPtr()),
+        .released => try ue.AddPointerReleased(d.comPtr()),
+        .capture_lost => try ue.AddPointerCaptureLost(d.comPtr()),
+        .entered => try ue.AddPointerEntered(d.comPtr()),
+        .exited => try ue.AddPointerExited(d.comPtr()),
+    };
+}
 
 pub const SurfaceSlots = struct {
     /// Outer 2x2 Grid wrapping `surface_grid` at (0, 0), `right_slot` at (0, 1),
@@ -1182,7 +1397,104 @@ pub const SurfaceSlots = struct {
     bottom_max_ratio: f64 = MAX_RATIO,
     right_image_stack_fe: ?*com.IFrameworkElement = null,
     bottom_image_stack_fe: ?*com.IFrameworkElement = null,
+    right_chrome: SlotChrome = .{ .edge = .right },
+    bottom_chrome: SlotChrome = .{ .edge = .bottom },
     detached: bool = false,
+
+    fn chromeFor(self: *SurfaceSlots, edge: Edge) *SlotChrome {
+        return switch (edge) {
+            .right => &self.right_chrome,
+            .bottom => &self.bottom_chrome,
+        };
+    }
+
+    /// Build the splitter and close button for `edge` once and wire their
+    /// handlers. Failures only cost the chrome; the preview itself still shows.
+    fn ensureChrome(self: *SurfaceSlots, alloc: Allocator, xaml_reader: *com.IXamlReaderStatics, edge: Edge) void {
+        const chrome = self.chromeFor(edge);
+        chrome.slots = self;
+        if (chrome.splitter == null) {
+            if (loadTrustedXaml(alloc, xaml_reader, splitterXaml(edge))) |insp| {
+                chrome.splitter = insp;
+                chrome.splitter_panel = insp.queryInterface(com.IPanel) catch null;
+                if (insp.queryInterface(com.IUIElement)) |ue| {
+                    defer ue.release();
+                    ue.SetIsTabStop(false) catch {};
+                    addPointerHandler(ue, .pressed, chrome, &onSplitterPressed) catch |err| log.warn("splitter pressed handler: {}", .{err});
+                    addPointerHandler(ue, .moved, chrome, &onSplitterMoved) catch |err| log.warn("splitter moved handler: {}", .{err});
+                    addPointerHandler(ue, .released, chrome, &onSplitterReleased) catch |err| log.warn("splitter released handler: {}", .{err});
+                    addPointerHandler(ue, .capture_lost, chrome, &onSplitterCaptureLost) catch |err| log.warn("splitter capture-lost handler: {}", .{err});
+                    addPointerHandler(ue, .entered, chrome, &onSplitterEntered) catch {};
+                    addPointerHandler(ue, .exited, chrome, &onSplitterExited) catch {};
+                } else |_| {}
+                if (insp.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.SetAllowFocusOnInteraction(false) catch {};
+                } else |_| {}
+            } else |err| log.warn("tab_slot: splitter xaml load failed edge={s} err={}", .{ edge.name(), err });
+        }
+        if (chrome.close == null) {
+            if (loadTrustedXaml(alloc, xaml_reader, closeButtonXaml())) |insp| {
+                chrome.close = insp;
+                chrome.close_panel = insp.queryInterface(com.IPanel) catch null;
+                if (insp.queryInterface(com.IUIElement)) |ue| {
+                    defer ue.release();
+                    ue.SetIsTabStop(false) catch {};
+                    if (ChromeTappedDelegate.createWithIid(std.heap.page_allocator, chrome, &onCloseTapped, &com.IID_TappedEventHandler)) |d| {
+                        defer d.release();
+                        _ = ue.AddTapped(d.comPtr()) catch |err| log.warn("close tapped handler: {}", .{err});
+                    } else |err| log.warn("close tapped delegate: {}", .{err});
+                    addPointerHandler(ue, .entered, chrome, &onCloseEntered) catch {};
+                    addPointerHandler(ue, .exited, chrome, &onCloseExited) catch {};
+                } else |_| {}
+                if (insp.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.SetAllowFocusOnInteraction(false) catch {};
+                } else |_| {}
+            } else |err| log.warn("tab_slot: close button xaml load failed edge={s} err={}", .{ edge.name(), err });
+        }
+    }
+
+    /// Resize the slot to the extent the user dragged the splitter to (UI thread).
+    pub fn applyUserExtent(self: *SurfaceSlots, edge: Edge, extent: f64) void {
+        if (self.detached) return;
+        const chrome = self.chromeFor(edge);
+        chrome.user_extent = extent;
+        const px: u32 = @intFromFloat(@max(1.0, extent));
+        switch (edge) {
+            .right => {
+                if (self.right_col_def) |col| {
+                    col.SetMaxWidth(extent) catch {};
+                    col.SetWidth(.{ .Value = extent, .GridUnitType = com.GridUnitType.Pixel }) catch {};
+                }
+                if (self.right_slot) |s| {
+                    if (s.queryInterface(com.IFrameworkElement)) |fe| {
+                        defer fe.release();
+                        fe.SetMaxWidth(extent) catch {};
+                    } else |_| {}
+                }
+                if (self.right_image_stack_fe) |stack_fe| {
+                    stack_fe.SetWidth(@max(120.0, @floor(extent - IMAGE_CONTENT_INSET_DIP))) catch {};
+                }
+                self.right_size = .{ .px = px };
+                self.right_max_ratio = USER_MAX_RATIO;
+            },
+            .bottom => {
+                if (self.bottom_row_def) |row| {
+                    row.SetMaxHeight(extent) catch {};
+                    row.SetHeight(.{ .Value = extent, .GridUnitType = com.GridUnitType.Pixel }) catch {};
+                }
+                if (self.bottom_slot) |s| {
+                    if (s.queryInterface(com.IFrameworkElement)) |fe| {
+                        defer fe.release();
+                        fe.SetMaxHeight(extent) catch {};
+                    } else |_| {}
+                }
+                self.bottom_size = .{ .px = px };
+                self.bottom_max_ratio = USER_MAX_RATIO;
+            },
+        }
+    }
 
     pub fn init(surface_grid: *winrt.IInspectable) !SurfaceSlots {
         var self = SurfaceSlots{};
@@ -1294,11 +1606,19 @@ pub const SurfaceSlots = struct {
             .bottom => self.bottom_slot orelse return,
         };
 
+        if (payload == .clear) {
+            self.clearSlot(edge);
+            return;
+        }
+
+        self.ensureChrome(alloc, xaml_reader, edge);
+        // A size the user picked by dragging the splitter wins over the
+        // requested size, and may use up to USER_MAX_RATIO of the window.
+        const user_extent = self.chromeFor(edge).user_extent;
+        const eff_size: SizeSpec = if (user_extent) |e| .{ .px = @intFromFloat(@max(1.0, e)) } else size;
+
         switch (payload) {
-            .clear => {
-                self.clearSlot(edge);
-                return;
-            },
+            .clear => unreachable,
             .xaml => |xaml_utf8| {
                 // Load XAML first: if XamlReader.Load rejects the markup, leave any
                 // existing slot visual intact rather than blanking the slot.
@@ -1309,15 +1629,17 @@ pub const SurfaceSlots = struct {
                 const loaded: *winrt.IInspectable = @ptrCast(@alignCast(loaded_gen));
                 defer _ = loaded.release();
 
-                try self.attachVisual(slot_insp, loaded, null, edge, size, MAX_RATIO, false, avail_w_dip, avail_h_dip);
+                const ratio = if (user_extent != null) USER_MAX_RATIO else MAX_RATIO;
+                try self.attachVisual(slot_insp, loaded, null, edge, eff_size, ratio, false, avail_w_dip, avail_h_dip);
             },
             .image => |img| {
-                const content_w = computeImageContentWidthDip(edge, size, avail_w_dip);
+                const ratio = if (user_extent != null) USER_MAX_RATIO else MAX_IMAGE_RATIO;
+                const content_w = computeImageContentWidthDipWithRatio(edge, eff_size, avail_w_dip, ratio);
                 const built = try buildImageVisual(alloc, xaml_reader, edge, content_w, img);
                 defer _ = built.root.release();
                 errdefer if (built.stack_fe) |fe| fe.release();
 
-                try self.attachVisual(slot_insp, built.root, built.stack_fe, edge, size, MAX_IMAGE_RATIO, true, avail_w_dip, avail_h_dip);
+                try self.attachVisual(slot_insp, built.root, built.stack_fe, edge, eff_size, ratio, true, avail_w_dip, avail_h_dip);
             },
         }
     }
@@ -1334,13 +1656,14 @@ pub const SurfaceSlots = struct {
         avail_w_dip: f64,
         avail_h_dip: f64,
     ) !void {
+        // The slot container must stay hit-testable so the splitter and close
+        // button receive pointer input; it has no background, so empty areas
+        // still pass clicks through. Keyboard focus stays locked out either way.
+        enforceScrollableReadOnly(slot_insp);
         if (allow_scroll_hit_test) {
-            // Enable native ScrollViewer mouse-wheel / Ctrl+wheel zoom / scrollbar
-            // hit-testing while keeping keyboard focus locked out of the preview slot.
-            enforceScrollableReadOnly(slot_insp);
+            // Enable native ScrollViewer mouse-wheel / Ctrl+wheel zoom / scrollbar hit-testing.
             enforceScrollableReadOnly(loaded);
         } else {
-            enforceReadOnly(slot_insp);
             enforceReadOnly(loaded);
         }
 
@@ -1354,6 +1677,11 @@ pub const SurfaceSlots = struct {
 
         try children.clear();
         try children.append(@ptrCast(loaded));
+        // Chrome goes after the content so it is drawn and hit-tested on top.
+        const chrome = self.chromeFor(edge);
+        chrome.dragging = false;
+        if (chrome.splitter) |s| children.append(@ptrCast(s)) catch |err| log.warn("append splitter: {}", .{err});
+        if (chrome.close) |c| children.append(@ptrCast(c)) catch |err| log.warn("append close: {}", .{err});
 
         switch (edge) {
             .right => {
@@ -1402,6 +1730,7 @@ pub const SurfaceSlots = struct {
 
         clearPanelChildren(slot_insp);
         enforceReadOnly(slot_insp);
+        self.chromeFor(edge).dragging = false;
 
         if (slot_insp.queryInterface(com.IUIElement)) |ui| {
             defer ui.release();
@@ -1460,7 +1789,7 @@ pub const SurfaceSlots = struct {
                 } else |_| {}
             }
             if (self.right_image_stack_fe) |stack_fe| {
-                stack_fe.SetWidth(computeImageContentWidthDip(.right, sz, avail_w_dip)) catch {};
+                stack_fe.SetWidth(computeImageContentWidthDipWithRatio(.right, sz, avail_w_dip, self.right_max_ratio)) catch {};
             }
         }
         if (self.bottom_size) |sz| {
@@ -1476,7 +1805,7 @@ pub const SurfaceSlots = struct {
                 } else |_| {}
             }
             if (self.bottom_image_stack_fe) |stack_fe| {
-                stack_fe.SetWidth(computeImageContentWidthDip(.bottom, sz, avail_w_dip)) catch {};
+                stack_fe.SetWidth(computeImageContentWidthDipWithRatio(.bottom, sz, avail_w_dip, self.bottom_max_ratio)) catch {};
             }
         }
     }
@@ -1496,6 +1825,8 @@ pub const SurfaceSlots = struct {
 
     /// Release all COM references. Safe to call after `detachOnUiThread()`.
     pub fn deinit(self: *SurfaceSlots) void {
+        self.right_chrome.deinit();
+        self.bottom_chrome.deinit();
         if (self.right_image_stack_fe) |fe| {
             fe.release();
             self.right_image_stack_fe = null;
@@ -1612,6 +1943,14 @@ fn buildImageVisual(
     }
 
     return .{ .root = frame_insp, .stack_fe = stack_fe_opt };
+}
+
+/// Load one of this file's own constant XAML strings (never user input).
+fn loadTrustedXaml(alloc: Allocator, xaml_reader: *com.IXamlReaderStatics, xaml: []const u8) !*winrt.IInspectable {
+    const hstr = try winrt.hstringRuntime(alloc, xaml);
+    defer winrt.deleteHString(hstr);
+    const loaded_gen = try xaml_reader.load(hstr);
+    return @ptrCast(@alignCast(loaded_gen));
 }
 
 fn clearPanelChildren(insp: *winrt.IInspectable) void {
@@ -2085,4 +2424,74 @@ test "PendingLabelQueue coalesces by tab_id without leaking superseded labels" {
     for (drained.items) |entry| {
         if (entry.label_utf8) |l| testing.allocator.free(l);
     }
+}
+
+test "computeUserSlotExtent: cartesian outer extent x pointer position stays in [min, 85%] and tracks the pointer" {
+    const outers = [_]f64{ 100.0, 160.0, 188.0, 400.0, 800.0, 1280.0, 1920.0, 3840.0 };
+    // Pointer positions as fractions of the outer extent, including outside the
+    // grid on both sides (capture keeps delivering moves past the edges).
+    const fracs = [_]f64{ -0.5, 0.0, 0.05, 0.15, 0.3, 0.5, 0.7, 0.85, 0.95, 1.0, 1.5 };
+    for (outers) |outer| {
+        const max_extent = @floor(outer * USER_MAX_RATIO);
+        const min_extent = @min(MIN_USER_SLOT_DIP, max_extent);
+        for (fracs) |f| {
+            const pos = outer * f;
+            const got = computeUserSlotExtent(outer, pos).?;
+            try std.testing.expect(got >= min_extent);
+            try std.testing.expect(got <= max_extent);
+            const raw = outer - pos;
+            if (raw >= min_extent and raw <= max_extent) {
+                try std.testing.expectEqual(@floor(raw), got);
+            }
+        }
+    }
+}
+
+test "computeUserSlotExtent: rejects unknown layout sizes" {
+    try std.testing.expect(computeUserSlotExtent(0.0, 10.0) == null);
+    try std.testing.expect(computeUserSlotExtent(-5.0, 10.0) == null);
+    try std.testing.expect(computeUserSlotExtent(std.math.nan(f64), 10.0) == null);
+    try std.testing.expect(computeUserSlotExtent(std.math.inf(f64), 10.0) == null);
+    try std.testing.expect(computeUserSlotExtent(800.0, std.math.nan(f64)) == null);
+}
+
+test "computeImageContentWidthDipWithRatio: default ratio matches the old helper, user ratio allows wider content" {
+    const edges = [_]Edge{ .right, .bottom };
+    const sizes = [_]SizeSpec{ .auto, .{ .px = 300 }, .{ .px = 560 }, .{ .px = 1500 } };
+    const widths = [_]f64{ 0.0, 640.0, 1280.0, 2560.0 };
+    for (edges) |edge| for (sizes) |size| for (widths) |w| {
+        try std.testing.expectEqual(
+            computeImageContentWidthDip(edge, size, w),
+            computeImageContentWidthDipWithRatio(edge, size, w, MAX_IMAGE_RATIO),
+        );
+        const wide = computeImageContentWidthDipWithRatio(edge, size, w, USER_MAX_RATIO);
+        try std.testing.expect(wide >= computeImageContentWidthDip(edge, size, w));
+        try std.testing.expect(wide >= 120.0);
+    };
+    // A 1500 px user width on a 2560 DIP window is no longer capped at 55%.
+    try std.testing.expectEqual(@as(f64, 1500.0 - IMAGE_CONTENT_INSET_DIP), computeImageContentWidthDipWithRatio(.right, .{ .px = 1500 }, 2560.0, USER_MAX_RATIO));
+}
+
+test "slot chrome XAML is well-formed, carries automation ids, and stays out of the hit path where it should" {
+    for ([_]Edge{ .right, .bottom }) |edge| {
+        const x = splitterXaml(edge);
+        try validateXaml(x);
+        try std.testing.expect(std.mem.indexOf(u8, x, SPLITTER_AUTOMATION_ID) != null);
+        try std.testing.expect(std.mem.indexOf(u8, x, "Background=\"#01000000\"") != null);
+        switch (edge) {
+            .right => try std.testing.expect(std.mem.indexOf(u8, x, "Width=\"8\" HorizontalAlignment=\"Left\"") != null),
+            .bottom => try std.testing.expect(std.mem.indexOf(u8, x, "Height=\"8\" HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Top\"") != null),
+        }
+    }
+    const c = closeButtonXaml();
+    try validateXaml(c);
+    try std.testing.expect(std.mem.indexOf(u8, c, CLOSE_BUTTON_AUTOMATION_ID) != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "HorizontalAlignment=\"Right\" VerticalAlignment=\"Top\"") != null);
+}
+
+test "image frame caption leaves room on the right for the close button" {
+    const alloc = std.testing.allocator;
+    const x = try buildImageFrameXaml(alloc, .right, 2, 500.0, "doc.pdf (2 pages)");
+    defer alloc.free(x);
+    try std.testing.expect(std.mem.indexOf(u8, x, "Padding=\"10,6,36,6\"") != null);
 }
