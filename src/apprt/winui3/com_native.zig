@@ -764,3 +764,32 @@ pub const IImage = extern struct {
         try hrCheck(self.lpVtbl.SetStretch(@ptrCast(self), value));
     }
 };
+
+/// Microsoft.Web.WebView2.Core.ICoreWebView2EnvironmentStatics (WebView2 SDK
+/// 1.0.2651.64, the version Windows App SDK 1.6 ships). Only the slot used to
+/// detect whether a WebView2 Runtime is installed is typed; IID and slot order
+/// come from Microsoft.Web.WebView2.Core.winmd via win-zig-bindgen.
+pub const ICoreWebView2EnvironmentStatics = extern struct {
+    pub const IID = GUID{ .data1 = 0x0e33f804, .data2 = 0xf20b, .data3 = 0x5635, .data4 = .{ 0x84, 0x91, 0x16, 0x2a, 0xaa, 0x27, 0x51, 0x7b } };
+    lpVtbl: *const VTable,
+    pub const VTable = extern struct {
+        QueryInterface: *const fn (*anyopaque, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+        AddRef: *const fn (*anyopaque) callconv(.winapi) u32,
+        Release: *const fn (*anyopaque) callconv(.winapi) u32,
+        GetIids: VtblPlaceholder,
+        GetRuntimeClassName: VtblPlaceholder,
+        GetTrustLevel: VtblPlaceholder,
+        CreateAsync: VtblPlaceholder,
+        CreateWithOptionsAsync: VtblPlaceholder,
+        GetAvailableBrowserVersionString: *const fn (*anyopaque, *HSTRING) callconv(.winapi) HRESULT,
+    };
+    pub fn release(self: *@This()) void {
+        comRelease(self);
+    }
+    /// Caller owns the returned HSTRING (may be null when no runtime is found).
+    pub fn GetAvailableBrowserVersionString(self: *@This()) !HSTRING {
+        var out: HSTRING = null;
+        try hrCheck(self.lpVtbl.GetAvailableBrowserVersionString(@ptrCast(self), &out));
+        return out;
+    }
+};

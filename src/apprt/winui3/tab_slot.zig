@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const com = @import("com.zig");
 const gen = @import("com_generated.zig");
 const winrt = @import("winrt.zig");
+const com_native = @import("com_native.zig");
 
 const log = std.log.scoped(.winui3_tab_slot);
 
@@ -39,6 +40,10 @@ pub const MAX_IMAGE_CAPTION_B64_BYTES: usize = 1024;
 pub const MAX_TAB_LABEL_BYTES: usize = 128;
 /// Maximum allowed Base64-encoded pinned tab label length (bytes).
 pub const MAX_TAB_LABEL_B64_BYTES: usize = 256;
+/// Maximum allowed decoded web preview URL length (bytes, `SET_TAB_WEB`).
+pub const MAX_WEB_URL_BYTES: usize = 4096;
+/// Maximum allowed Base64-encoded web preview URL field length (bytes).
+pub const MAX_WEB_URL_B64_BYTES: usize = 5464;
 /// Maximum distinct `(tab_id, edge)` entries retained in the pending queue.
 pub const MAX_PENDING_SLOTS: usize = 64;
 /// Fallback container dimensions (DIP) when actual layout size is not yet known.
@@ -523,23 +528,37 @@ pub const ImagePayload = struct {
     }
 };
 
+pub const WebPayload = struct {
+    /// Validated `http://` or `https://` URL (see `validateWebUrl`).
+    url_utf8: []u8,
+    caption_utf8: ?[]u8 = null,
+
+    pub fn deinit(self: *WebPayload, allocator: Allocator) void {
+        allocator.free(self.url_utf8);
+        if (self.caption_utf8) |c| allocator.free(c);
+        self.* = undefined;
+    }
+};
+
 pub const Payload = union(enum) {
     clear,
     xaml: []u8,
     image: ImagePayload,
+    web: WebPayload,
 
     pub fn deinit(self: *Payload, allocator: Allocator) void {
         switch (self.*) {
             .clear => {},
             .xaml => |buf| allocator.free(buf),
             .image => |*img| img.deinit(allocator),
+            .web => |*w| w.deinit(allocator),
         }
         self.* = .clear;
     }
 
     pub fn maxRatio(self: Payload) f64 {
         return switch (self) {
-            .image => MAX_IMAGE_RATIO,
+            .image, .web => MAX_IMAGE_RATIO,
             .xaml, .clear => MAX_RATIO,
         };
     }
@@ -549,6 +568,7 @@ pub const Payload = union(enum) {
             .clear => "clear",
             .xaml => "xaml",
             .image => "image",
+            .web => "web",
         };
     }
 };
@@ -955,6 +975,314 @@ pub fn buildImageFrameXaml(
     return try out.toOwnedSlice(allocator);
 }
 
+// ---------------------------------------------------------------------------
+// Web previews (`SET_TAB_WEB`): a live WebView2 page in the slot
+// ---------------------------------------------------------------------------
+
+pub const WebValidationError = error{
+    EmptyUrl,
+    UrlTooLarge,
+    UrlSchemeNotAllowed,
+    InvalidUrl,
+};
+
+pub const ParseWebError = WebValidationError || error{
+    InvalidWebUsage,
+    InvalidEdge,
+    InvalidSize,
+    InvalidBase64,
+    InvalidUtf8,
+    NullByte,
+    ControlCharForbidden,
+    CaptionTooLarge,
+    OutOfMemory,
+};
+
+pub const ParsedWebRequest = struct {
+    tab_selector: []const u8,
+    edge: Edge,
+    size: SizeSpec,
+    /// `null` when clearing the slot (`clear` or `size == 0`).
+    web: ?WebPayload,
+
+    pub fn deinit(self: *ParsedWebRequest, allocator: Allocator) void {
+        if (self.web) |*w| {
+            w.deinit(allocator);
+            self.web = null;
+        }
+    }
+};
+
+/// Length of the `http://` / `https://` prefix of `url`, or null for any
+/// other scheme (`file:`, `javascript:`, `data:`, `ms-appx:`, ...).
+pub fn webUrlSchemeLen(url: []const u8) ?usize {
+    if (url.len >= 8 and std.ascii.eqlIgnoreCase(url[0..8], "https://")) return 8;
+    if (url.len >= 7 and std.ascii.eqlIgnoreCase(url[0..7], "http://")) return 7;
+    return null;
+}
+
+/// Pure syntax validation for `SET_TAB_WEB` URLs.
+///
+/// Accepts only absolute `http://` or `https://` URLs with a non-empty host and
+/// no user info (`user@host` can disguise the real host). The whole URL must be
+/// printable ASCII without spaces, quotes, angle brackets, backslashes or
+/// backticks: non-ASCII has to be percent-encoded. Everything else
+/// (`file:`, `javascript:`, `data:`, relative URLs, ...) is rejected.
+pub fn validateWebUrl(url: []const u8) WebValidationError!void {
+    if (url.len == 0) return error.EmptyUrl;
+    if (url.len > MAX_WEB_URL_BYTES) return error.UrlTooLarge;
+    for (url) |c| {
+        if (c <= 0x20 or c >= 0x7F) return error.InvalidUrl;
+        switch (c) {
+            '"', '\'', '<', '>', '\\', '`', '|' => return error.InvalidUrl,
+            else => {},
+        }
+    }
+    const scheme_len = webUrlSchemeLen(url) orelse return error.UrlSchemeNotAllowed;
+    const rest = url[scheme_len..];
+    const authority_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const authority = rest[0..authority_end];
+    if (authority.len == 0) return error.InvalidUrl;
+    if (std.mem.indexOfScalar(u8, authority, '@') != null) return error.InvalidUrl;
+    // Host part (before an optional `:port`) must not be empty.
+    const host_end = if (authority[0] == '[')
+        (std.mem.indexOfScalar(u8, authority, ']') orelse return error.InvalidUrl) + 1
+    else
+        std.mem.indexOfScalar(u8, authority, ':') orelse authority.len;
+    if (host_end == 0) return error.InvalidUrl;
+    if (host_end < authority.len) {
+        if (authority[host_end] != ':') return error.InvalidUrl;
+        const port = authority[host_end + 1 ..];
+        if (port.len == 0 or port.len > 5) return error.InvalidUrl;
+        for (port) |c| if (!std.ascii.isDigit(c)) return error.InvalidUrl;
+    }
+}
+
+/// Decode an optional Base64 caption field shared by the web preview parser.
+fn decodeWebCaption(allocator: Allocator, raw_untrimmed: []const u8) ParseWebError!?[]u8 {
+    const cap_raw = std.mem.trim(u8, raw_untrimmed, " \t\r\n");
+    if (cap_raw.len == 0) return null;
+    if (cap_raw.len > MAX_IMAGE_CAPTION_B64_BYTES) return error.CaptionTooLarge;
+    const decoder = std.base64.standard.Decoder;
+    const cap_len = decoder.calcSizeForSlice(cap_raw) catch return error.InvalidBase64;
+    if (cap_len > MAX_IMAGE_CAPTION_BYTES) return error.CaptionTooLarge;
+    if (cap_len == 0) return null;
+    const cap_buf = try allocator.alloc(u8, cap_len);
+    errdefer allocator.free(cap_buf);
+    decoder.decode(cap_buf, cap_raw) catch return error.InvalidBase64;
+    if (std.mem.indexOfScalar(u8, cap_buf, 0) != null) return error.NullByte;
+    if (!std.unicode.utf8ValidateSlice(cap_buf)) return error.InvalidUtf8;
+    for (cap_buf) |c| {
+        if (c < 0x20 and c != '\t') return error.ControlCharForbidden;
+    }
+    return cap_buf;
+}
+
+/// Parse `SET_TAB_WEB|<tab>|<edge>|<size>|<url_b64|clear>[|<caption_b64>]`.
+pub fn parseWebRequest(allocator: Allocator, req: []const u8) ParseWebError!ParsedWebRequest {
+    var it = std.mem.splitScalar(u8, req, '|');
+    const cmd = it.next() orelse return error.InvalidWebUsage;
+    if (!std.mem.eql(u8, cmd, "SET_TAB_WEB")) return error.InvalidWebUsage;
+
+    const tab_sel = std.mem.trim(u8, it.next() orelse return error.InvalidWebUsage, " \t\r\n");
+    if (tab_sel.len == 0) return error.InvalidWebUsage;
+
+    const edge_raw = it.next() orelse return error.InvalidWebUsage;
+    const size_raw = it.next() orelse return error.InvalidWebUsage;
+    const url_raw = std.mem.trim(u8, it.next() orelse return error.InvalidWebUsage, " \t\r\n");
+    const caption_raw_opt = it.next();
+    if (it.next() != null) return error.InvalidWebUsage;
+
+    const edge = Edge.parse(edge_raw) orelse return error.InvalidEdge;
+    const size = SizeSpec.parse(size_raw) orelse return error.InvalidSize;
+
+    if (std.ascii.eqlIgnoreCase(url_raw, "clear") or (size == .px and size.px == 0)) {
+        return .{ .tab_selector = tab_sel, .edge = edge, .size = .{ .px = 0 }, .web = null };
+    }
+
+    if (url_raw.len == 0) return error.EmptyUrl;
+    if (url_raw.len > MAX_WEB_URL_B64_BYTES) return error.UrlTooLarge;
+
+    const decoder = std.base64.standard.Decoder;
+    const decoded_len = decoder.calcSizeForSlice(url_raw) catch return error.InvalidBase64;
+    if (decoded_len == 0) return error.EmptyUrl;
+    if (decoded_len > MAX_WEB_URL_BYTES) return error.UrlTooLarge;
+
+    const url_buf = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(url_buf);
+    decoder.decode(url_buf, url_raw) catch return error.InvalidBase64;
+    try validateWebUrl(url_buf);
+
+    const caption = if (caption_raw_opt) |raw| try decodeWebCaption(allocator, raw) else null;
+
+    return .{
+        .tab_selector = tab_sel,
+        .edge = edge,
+        .size = size,
+        .web = .{ .url_utf8 = url_buf, .caption_utf8 = caption },
+    };
+}
+
+/// Environment variable that overrides WebView2 Runtime detection
+/// (`missing` / `present`), so the "no runtime" path can be tested on a PC
+/// that has the runtime installed.
+pub const WEBVIEW2_RUNTIME_OVERRIDE_ENV = "GHOSTTY_WEBVIEW2_RUNTIME";
+
+/// True when `GetAvailableBrowserVersionString` reported a real runtime:
+/// Microsoft treats an empty value or `0.0.0.0` as "not installed".
+pub fn isUsableBrowserVersion(version: []const u8) bool {
+    const v = std.mem.trim(u8, version, " \t\r\n");
+    return v.len > 0 and !std.mem.eql(u8, v, "0.0.0.0");
+}
+
+/// Decode `GHOSTTY_WEBVIEW2_RUNTIME`: `missing` forces "no runtime",
+/// `present` forces "runtime installed", anything else means "detect".
+pub fn webView2RuntimeOverride(value: ?[]const u8) ?bool {
+    const v = std.mem.trim(u8, value orelse return null, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(v, "missing")) return false;
+    if (std.ascii.eqlIgnoreCase(v, "present")) return true;
+    return null;
+}
+
+var webview2_runtime_found = std.atomic.Value(bool).init(false);
+
+/// Whether a WebView2 Runtime (Edge) is installed, so `SET_TAB_WEB` can answer
+/// `ERR|webview2_runtime_missing` instead of leaving a blank slot. Uses
+/// `CoreWebView2Environment.GetAvailableBrowserVersionString()`, the check
+/// Microsoft recommends over registry keys. Runs on a short-lived MTA thread so
+/// it never depends on the caller's COM apartment; a positive answer is cached.
+pub fn webView2RuntimeAvailable() bool {
+    const override_raw = std.process.getEnvVarOwned(std.heap.page_allocator, WEBVIEW2_RUNTIME_OVERRIDE_ENV) catch null;
+    defer if (override_raw) |o| std.heap.page_allocator.free(o);
+    if (webView2RuntimeOverride(override_raw)) |forced| return forced;
+    if (webview2_runtime_found.load(.acquire)) return true;
+
+    var found = false;
+    const t = std.Thread.spawn(.{}, probeWebView2Runtime, .{&found}) catch return false;
+    t.join();
+    if (found) webview2_runtime_found.store(true, .release);
+    return found;
+}
+
+/// The WebView2 WinRT component shipped next to ghostty.exe (see
+/// xaml/prebuilt/runtime/x64). WinUI's WebView2 control needs it there.
+pub const WEBVIEW2_CORE_DLL = "Microsoft.Web.WebView2.Core.dll";
+
+const DllGetActivationFactoryFn = *const fn (?*anyopaque, *?*anyopaque) callconv(.winapi) i32;
+
+/// Load `Microsoft.Web.WebView2.Core.dll` from the exe folder by full path and
+/// get the `CoreWebView2Environment` statics from it. Going through
+/// RoGetActivationFactory fails here with 0x8007007E (the DLL-name lookup does
+/// not see app-local DLLs, microsoft/microsoft-ui-xaml#12158); loading by full
+/// path is the documented workaround and also keeps the module loaded for the
+/// WebView2 control that is created afterwards.
+fn webView2EnvironmentStatics() ?*com_native.ICoreWebView2EnvironmentStatics {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_dir = std.fs.selfExeDirPath(&path_buf) catch return null;
+    var full_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    const full = std.fmt.bufPrint(&full_buf, "{s}\\{s}", .{ exe_dir, WEBVIEW2_CORE_DLL }) catch return null;
+    var wbuf: [std.fs.max_path_bytes + 64:0]u16 = undefined;
+    const wlen = std.unicode.utf8ToUtf16Le(&wbuf, full) catch return null;
+    wbuf[wlen] = 0;
+    const module = std.os.windows.kernel32.LoadLibraryW(wbuf[0..wlen :0].ptr) orelse {
+        log.warn("tab_slot: {s} not loadable from {s}", .{ WEBVIEW2_CORE_DLL, exe_dir });
+        return null;
+    };
+    const get_factory: DllGetActivationFactoryFn = @ptrCast(std.os.windows.kernel32.GetProcAddress(module, "DllGetActivationFactory") orelse return null);
+    const cls = winrt.hstring("Microsoft.Web.WebView2.Core.CoreWebView2Environment") catch return null;
+    defer winrt.deleteHString(cls);
+    var factory: ?*anyopaque = null;
+    if (get_factory(@ptrCast(cls), &factory) < 0) return null;
+    const unk: *gen.IUnknown = @ptrCast(@alignCast(factory orelse return null));
+    defer unk.release();
+    return unk.queryInterface(com_native.ICoreWebView2EnvironmentStatics) catch null;
+}
+
+fn probeWebView2Runtime(found: *bool) void {
+    const hr_init = winrt.RoInitialize(1); // RO_INIT_MULTITHREADED
+    defer if (hr_init >= 0) winrt.RoUninitialize();
+    const statics = webView2EnvironmentStatics() orelse {
+        log.warn("tab_slot: WebView2 core component unavailable", .{});
+        return;
+    };
+    defer statics.release();
+    const ver_h = statics.GetAvailableBrowserVersionString() catch |err| {
+        log.warn("tab_slot: no WebView2 Runtime: {}", .{err});
+        return;
+    };
+    const h = ver_h orelse return;
+    defer winrt.deleteHString(@ptrCast(h));
+    var buf: [64]u8 = undefined;
+    const n = std.unicode.utf16LeToUtf8(&buf, winrt.hstringSliceRaw(h)) catch return;
+    found.* = isUsableBrowserVersion(buf[0..n]);
+    log.info("tab_slot: WebView2 Runtime version={s}", .{buf[0..n]});
+}
+
+/// A web page has no natural width/height, so an `auto` slot (Grid `Auto`
+/// track) would shrink to its minimum. For web previews `auto` means "as large
+/// as the cap allows": the full `max_ratio` share of the window. Pixel sizes
+/// pass through (computeTrack clamps them later).
+pub fn resolveWebSlotSize(size: SizeSpec, edge: Edge, avail_w_dip: f64, avail_h_dip: f64, max_ratio: f64) SizeSpec {
+    return switch (size) {
+        .px => size,
+        .auto => blk: {
+            const track = switch (edge) {
+                .right => computeTrackWithRatio(.auto, avail_w_dip, FALLBACK_WIDTH_DIP, max_ratio),
+                .bottom => computeTrackWithRatio(.auto, avail_h_dip, FALLBACK_HEIGHT_DIP, max_ratio),
+            };
+            break :blk .{ .px = @intFromFloat(@max(1.0, track.max_dip)) };
+        },
+    };
+}
+
+/// AutomationId of the WebView2 control, so UIA tests can find it.
+pub const WEBVIEW_AUTOMATION_ID = "TabSlotWebView";
+
+/// Build the trusted dark-frame XAML for a web preview: a caption row (the
+/// caption, or the URL itself) on top so the close button never covers the
+/// page, and a `WebView2` filling the rest with `Source` set to the validated,
+/// XML-escaped URL. The WebView2 keeps pointer and keyboard input so the page
+/// can be clicked, scrolled and typed into (for example a sign-in form).
+pub fn buildWebFrameXaml(
+    allocator: Allocator,
+    edge: Edge,
+    url_utf8: []const u8,
+    caption_utf8: ?[]const u8,
+) ![]u8 {
+    try validateWebUrl(url_utf8);
+    var out = std.ArrayListUnmanaged(u8){};
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(
+        allocator,
+        "<Border xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" " ++
+            "xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" " ++
+            "Background=\"#11141C\" BorderBrush=\"#2A3142\" BorderThickness=\"",
+    );
+    try out.appendSlice(allocator, switch (edge) {
+        .right => "1,0,0,0",
+        .bottom => "0,1,0,0",
+    });
+    try out.appendSlice(
+        allocator,
+        "\" Padding=\"10\"><Grid RowSpacing=\"8\">" ++
+            "<Grid.RowDefinitions><RowDefinition Height=\"Auto\"/><RowDefinition Height=\"*\"/></Grid.RowDefinitions>" ++
+            "<Border Grid.Row=\"0\" Background=\"#181D2B\" BorderBrush=\"#2A3347\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"10,6,36,6\">" ++
+            "<TextBlock FontSize=\"12\" FontWeight=\"SemiBold\" Foreground=\"#E2E8F0\" TextTrimming=\"CharacterEllipsis\" Text=\"",
+    );
+    const caption_trimmed = if (caption_utf8) |c| std.mem.trim(u8, c, " \t") else "";
+    try appendXmlEscaped(allocator, &out, if (caption_trimmed.len > 0) caption_trimmed else url_utf8);
+    try out.appendSlice(
+        allocator,
+        "\"/></Border>" ++
+            "<WebView2 x:Name=\"SlotWebView\" Grid.Row=\"1\" AutomationProperties.AutomationId=\"" ++ WEBVIEW_AUTOMATION_ID ++ "\" " ++
+            "AllowFocusOnInteraction=\"True\" HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Stretch\" Source=\"",
+    );
+    try appendXmlEscaped(allocator, &out, url_utf8);
+    try out.appendSlice(allocator, "\"/></Grid></Border>");
+    return try out.toOwnedSlice(allocator);
+}
+
 pub fn errorWireMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.InvalidUsage => "ERR|usage: SET_TAB_SLOT|<tab>|<edge>|<size>|<b64_xaml|clear>\n",
@@ -982,6 +1310,12 @@ pub fn errorWireMessage(err: anyerror) []const u8 {
         error.ImageNotFound => "ERR|image_not_found\n",
         error.ImageNotAFile => "ERR|image_not_a_file\n",
         error.CaptionTooLarge => "ERR|caption_too_large\n",
+        error.InvalidWebUsage => "ERR|usage: SET_TAB_WEB|<tab>|<edge>|<size>|<url_b64|clear>[|<caption_b64>]\n",
+        error.EmptyUrl => "ERR|empty_url\n",
+        error.UrlTooLarge => "ERR|url_too_large\n",
+        error.UrlSchemeNotAllowed => "ERR|url_scheme_not_allowed\n",
+        error.InvalidUrl => "ERR|invalid_url\n",
+        error.WebView2RuntimeMissing => "ERR|webview2_runtime_missing\n",
         error.InvalidLabelUsage => "ERR|usage: SET_TAB_LABEL|<tab>|<label_b64|clear>\n",
         error.EmptyLabel => "ERR|empty_label\n",
         error.LabelTooLarge => "ERR|label_too_large\n",
@@ -1640,6 +1974,16 @@ pub const SurfaceSlots = struct {
                 errdefer if (built.stack_fe) |fe| fe.release();
 
                 try self.attachVisual(slot_insp, built.root, built.stack_fe, edge, eff_size, ratio, true, avail_w_dip, avail_h_dip);
+            },
+            .web => |web| {
+                const frame_xaml = try buildWebFrameXaml(alloc, edge, web.url_utf8, web.caption_utf8);
+                defer alloc.free(frame_xaml);
+                const loaded = try loadTrustedXaml(alloc, xaml_reader, frame_xaml);
+                defer _ = loaded.release();
+
+                const ratio = if (user_extent != null) USER_MAX_RATIO else MAX_IMAGE_RATIO;
+                const web_size = resolveWebSlotSize(eff_size, edge, avail_w_dip, avail_h_dip, ratio);
+                try self.attachVisual(slot_insp, loaded, null, edge, web_size, ratio, true, avail_w_dip, avail_h_dip);
             },
         }
     }
@@ -2494,4 +2838,283 @@ test "image frame caption leaves room on the right for the close button" {
     const x = try buildImageFrameXaml(alloc, .right, 2, 500.0, "doc.pdf (2 pages)");
     defer alloc.free(x);
     try std.testing.expect(std.mem.indexOf(u8, x, "Padding=\"10,6,36,6\"") != null);
+}
+
+// ---------------------------------------------------------------------------
+// Web preview (`SET_TAB_WEB`) tests
+// ---------------------------------------------------------------------------
+
+test "validateWebUrl: cartesian scheme x authority x tail accepts only http(s) with a real host" {
+    const Scheme = struct { text: []const u8, ok: bool };
+    const schemes = [_]Scheme{
+        .{ .text = "http://", .ok = true },
+        .{ .text = "https://", .ok = true },
+        .{ .text = "HTTPS://", .ok = true },
+        .{ .text = "HtTp://", .ok = true },
+        .{ .text = "file:///", .ok = false },
+        .{ .text = "javascript:", .ok = false },
+        .{ .text = "data:", .ok = false },
+        .{ .text = "ftp://", .ok = false },
+        .{ .text = "ms-appx:///", .ok = false },
+        .{ .text = "//", .ok = false },
+        .{ .text = "", .ok = false },
+        .{ .text = "https:", .ok = false },
+    };
+    const Authority = struct { text: []const u8, ok: bool };
+    const authorities = [_]Authority{
+        .{ .text = "example.com", .ok = true },
+        .{ .text = "docs.google.com", .ok = true },
+        .{ .text = "localhost:8080", .ok = true },
+        .{ .text = "[::1]:443", .ok = true },
+        .{ .text = "127.0.0.1", .ok = true },
+        .{ .text = "", .ok = false },
+        .{ .text = "user@example.com", .ok = false },
+        .{ .text = "example.com:", .ok = false },
+        .{ .text = "example.com:abc", .ok = false },
+        .{ .text = "example.com:123456", .ok = false },
+        .{ .text = ":80", .ok = false },
+        .{ .text = "[::1", .ok = false },
+    };
+    const Tail = struct { text: []const u8, ok: bool };
+    const tails = [_]Tail{
+        .{ .text = "", .ok = true },
+        .{ .text = "/", .ok = true },
+        .{ .text = "/presentation/d/1AbC_-x/edit?usp=sharing#slide=id.p", .ok = true },
+        .{ .text = "?q=%E6%97%A5&x=1", .ok = true },
+        .{ .text = "/a b", .ok = false },
+        .{ .text = "/\"onload", .ok = false },
+        .{ .text = "/<script>", .ok = false },
+        .{ .text = "/a\\b", .ok = false },
+        .{ .text = "/\x01", .ok = false },
+        .{ .text = "/\xE6\x97\xA5", .ok = false },
+        .{ .text = "/a|b", .ok = false },
+    };
+
+    var buf: [256]u8 = undefined;
+    var cases: usize = 0;
+    for (schemes) |s| for (authorities) |a| for (tails) |t| {
+        const url = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ s.text, a.text, t.text });
+        const expect_ok = s.ok and a.ok and t.ok;
+        const got = validateWebUrl(url);
+        if (expect_ok) {
+            got catch |err| {
+                std.debug.print("expected ok: {s} got {}\n", .{ url, err });
+                return error.TestUnexpectedResult;
+            };
+        } else if (got) |_| {
+            // A rejected scheme can still form a valid URL by accident
+            // (`//` + `example.com` is not http(s) though): never accept it.
+            std.debug.print("expected reject: {s}\n", .{url});
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        cases += 1;
+    };
+    try testing.expectEqual(schemes.len * authorities.len * tails.len, cases);
+}
+
+test "validateWebUrl: error kinds for empty, oversize, scheme, and malformed URLs" {
+    try testing.expectError(error.EmptyUrl, validateWebUrl(""));
+    const big = try testing.allocator.alloc(u8, MAX_WEB_URL_BYTES + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'a');
+    @memcpy(big[0..8], "https://");
+    try testing.expectError(error.UrlTooLarge, validateWebUrl(big));
+    try testing.expectError(error.UrlSchemeNotAllowed, validateWebUrl("javascript:alert(1)"));
+    try testing.expectError(error.UrlSchemeNotAllowed, validateWebUrl("file:///C:/Windows/win.ini"));
+    try testing.expectError(error.UrlSchemeNotAllowed, validateWebUrl("JAVASCRIPT://example.com"));
+    try testing.expectError(error.InvalidUrl, validateWebUrl("https://"));
+    try testing.expectError(error.InvalidUrl, validateWebUrl("https://a b"));
+    // Exactly at the size limit is fine.
+    try validateWebUrl(big[0..MAX_WEB_URL_BYTES]);
+}
+
+test "webUrlSchemeLen recognises only http and https prefixes" {
+    try testing.expectEqual(@as(?usize, 7), webUrlSchemeLen("http://x"));
+    try testing.expectEqual(@as(?usize, 8), webUrlSchemeLen("https://x"));
+    try testing.expectEqual(@as(?usize, 8), webUrlSchemeLen("HTTPS://"));
+    try testing.expectEqual(@as(?usize, null), webUrlSchemeLen("http:/x"));
+    try testing.expectEqual(@as(?usize, null), webUrlSchemeLen("https:"));
+    try testing.expectEqual(@as(?usize, null), webUrlSchemeLen("file://x"));
+    try testing.expectEqual(@as(?usize, null), webUrlSchemeLen(""));
+}
+
+test "parseWebRequest: cartesian edge x size x target x caption" {
+    const edges = [_][]const u8{ "right", "bottom", "RIGHT" };
+    const sizes = [_][]const u8{ "560", "auto", "0", "1" };
+    const targets = [_][]const u8{ "https://example.com/", "clear", "CLEAR" };
+    const captions = [_]?[]const u8{ null, "", "Slides \xE6\x97\xA5" };
+    const url_b64 = "aHR0cHM6Ly9leGFtcGxlLmNvbS8="; // https://example.com/
+
+    var cases: usize = 0;
+    for (edges) |edge_s| for (sizes) |size_s| for (targets) |target| for (captions) |cap_opt| {
+        const enc = std.base64.standard.Encoder;
+        const target_field = if (std.ascii.eqlIgnoreCase(target, "clear")) target else url_b64;
+        var cap_buf: [64]u8 = undefined;
+        const req = if (cap_opt) |cap|
+            try std.fmt.allocPrint(testing.allocator, "SET_TAB_WEB|0|{s}|{s}|{s}|{s}", .{ edge_s, size_s, target_field, enc.encode(&cap_buf, cap) })
+        else
+            try std.fmt.allocPrint(testing.allocator, "SET_TAB_WEB|0|{s}|{s}|{s}", .{ edge_s, size_s, target_field });
+        defer testing.allocator.free(req);
+
+        var parsed = try parseWebRequest(testing.allocator, req);
+        defer parsed.deinit(testing.allocator);
+
+        try testing.expectEqual(Edge.parse(edge_s).?, parsed.edge);
+        try testing.expectEqualStrings("0", parsed.tab_selector);
+        const expect_clear = std.ascii.eqlIgnoreCase(target, "clear") or std.mem.eql(u8, size_s, "0");
+        if (expect_clear) {
+            try testing.expect(parsed.web == null);
+            try testing.expectEqual(SizeSpec{ .px = 0 }, parsed.size);
+        } else {
+            const w = parsed.web.?;
+            try testing.expectEqualStrings("https://example.com/", w.url_utf8);
+            try testing.expectEqual(SizeSpec.parse(size_s).?, parsed.size);
+            if (cap_opt) |cap| {
+                if (cap.len == 0) try testing.expect(w.caption_utf8 == null) else try testing.expectEqualStrings(cap, w.caption_utf8.?);
+            } else try testing.expect(w.caption_utf8 == null);
+        }
+        cases += 1;
+    };
+    try testing.expectEqual(edges.len * sizes.len * targets.len * captions.len, cases);
+}
+
+test "parseWebRequest: rejects bad usage, edge, size, base64, schemes and captions without leaking" {
+    const a = testing.allocator;
+    try testing.expectError(error.InvalidWebUsage, parseWebRequest(a, "SET_TAB_IMAGE|0|right|560|clear"));
+    try testing.expectError(error.InvalidWebUsage, parseWebRequest(a, "SET_TAB_WEB|0|right"));
+    try testing.expectError(error.InvalidWebUsage, parseWebRequest(a, "SET_TAB_WEB||right|560|clear"));
+    try testing.expectError(error.InvalidWebUsage, parseWebRequest(a, "SET_TAB_WEB|0|right|560|clear|x|y"));
+    try testing.expectError(error.InvalidEdge, parseWebRequest(a, "SET_TAB_WEB|0|left|560|clear"));
+    try testing.expectError(error.InvalidSize, parseWebRequest(a, "SET_TAB_WEB|0|right|-1|clear"));
+    try testing.expectError(error.EmptyUrl, parseWebRequest(a, "SET_TAB_WEB|0|right|560|"));
+    try testing.expectError(error.InvalidBase64, parseWebRequest(a, "SET_TAB_WEB|0|right|560|!!!!"));
+
+    const enc = std.base64.standard.Encoder;
+    const bad_urls = [_]struct { url: []const u8, err: anyerror }{
+        .{ .url = "file:///C:/x.png", .err = error.UrlSchemeNotAllowed },
+        .{ .url = "javascript:alert(1)", .err = error.UrlSchemeNotAllowed },
+        .{ .url = "data:text/html,hi", .err = error.UrlSchemeNotAllowed },
+        .{ .url = "https://user@evil.example", .err = error.InvalidUrl },
+        .{ .url = "https://a b", .err = error.InvalidUrl },
+    };
+    for (bad_urls) |c| {
+        var b64: [128]u8 = undefined;
+        const req = try std.fmt.allocPrint(a, "SET_TAB_WEB|0|right|560|{s}", .{enc.encode(&b64, c.url)});
+        defer a.free(req);
+        try testing.expectError(c.err, parseWebRequest(a, req));
+    }
+
+    // Caption errors after a valid URL must free the URL buffer (testing.allocator checks leaks).
+    var cap_b64: [64]u8 = undefined;
+    const ctrl_cap = try std.fmt.allocPrint(a, "SET_TAB_WEB|0|right|560|aHR0cHM6Ly9leGFtcGxlLmNvbS8=|{s}", .{enc.encode(&cap_b64, "a\x01b")});
+    defer a.free(ctrl_cap);
+    try testing.expectError(error.ControlCharForbidden, parseWebRequest(a, ctrl_cap));
+    try testing.expectError(error.InvalidBase64, parseWebRequest(a, "SET_TAB_WEB|0|right|560|aHR0cHM6Ly9leGFtcGxlLmNvbS8=|@@@@"));
+}
+
+test "buildWebFrameXaml: escapes URL and caption, carries WebView2 + automation id, per edge" {
+    const a = testing.allocator;
+    const url = "https://example.com/a?x=1&y=2";
+    const edges = [_]Edge{ .right, .bottom };
+    const captions = [_]?[]const u8{ null, "", "<b>\"Q&A\"</b>" };
+    for (edges) |edge| for (captions) |cap| {
+        const x = try buildWebFrameXaml(a, edge, url, cap);
+        defer a.free(x);
+        try testing.expect(std.mem.indexOf(u8, x, "<WebView2 x:Name=\"SlotWebView\"") != null);
+        try testing.expect(std.mem.indexOf(u8, x, "AutomationProperties.AutomationId=\"" ++ WEBVIEW_AUTOMATION_ID ++ "\"") != null);
+        try testing.expect(std.mem.indexOf(u8, x, "Source=\"https://example.com/a?x=1&amp;y=2\"") != null);
+        try testing.expect(std.mem.indexOf(u8, x, "x=1&y") == null);
+        try testing.expect(std.mem.indexOf(u8, x, "<b>") == null);
+        const thickness = if (edge == .right) "BorderThickness=\"1,0,0,0\"" else "BorderThickness=\"0,1,0,0\"";
+        try testing.expect(std.mem.indexOf(u8, x, thickness) != null);
+        // Caption row keeps room for the close button on the right.
+        try testing.expect(std.mem.indexOf(u8, x, "Padding=\"10,6,36,6\"") != null);
+        if (cap != null and cap.?.len > 0) {
+            try testing.expect(std.mem.indexOf(u8, x, "Text=\"&lt;b&gt;&quot;Q&amp;A&quot;&lt;/b&gt;\"") != null);
+        } else {
+            try testing.expect(std.mem.indexOf(u8, x, "Text=\"https://example.com/a?x=1&amp;y=2\"") != null);
+        }
+        // Balanced element tags: every opened Border/Grid closes.
+        try testing.expectEqual(std.mem.count(u8, x, "<Border "), std.mem.count(u8, x, "</Border>"));
+        try testing.expectEqual(std.mem.count(u8, x, "<Grid "), std.mem.count(u8, x, "</Grid>"));
+    };
+    try testing.expectError(error.UrlSchemeNotAllowed, buildWebFrameXaml(a, .right, "javascript:alert(1)", null));
+}
+
+test "SET_TAB_SLOT still rejects WebView2 after web previews were added" {
+    const x = try buildWebFrameXaml(testing.allocator, .right, "https://example.com/", null);
+    defer testing.allocator.free(x);
+    // Rejected either for the https: Source or for the WebView2 element itself.
+    if (validateXaml(x)) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expect(isForbiddenElement("WebView2"));
+}
+
+test "Payload.web: kind name, 55% ratio, and PendingQueue coalescing frees superseded web payloads" {
+    const a = testing.allocator;
+    var q = PendingQueue{};
+    defer q.clear(a);
+    for (0..3) |i| {
+        const url = try std.fmt.allocPrint(a, "https://example.com/{d}", .{i});
+        const p: Payload = .{ .web = .{ .url_utf8 = url, .caption_utf8 = try a.dupe(u8, "cap") } };
+        try testing.expectEqualStrings("web", p.kindName());
+        try testing.expectEqual(MAX_IMAGE_RATIO, p.maxRatio());
+        try q.upsert(a, 1, .right, .auto, p);
+    }
+    // Replacing a web payload with an image or clear also frees it.
+    try q.upsert(a, 1, .right, .{ .px = 0 }, .clear);
+    try testing.expectEqual(@as(usize, 1), q.len());
+}
+
+test "errorWireMessage covers the SET_TAB_WEB errors" {
+    try testing.expectEqualStrings("ERR|empty_url\n", errorWireMessage(error.EmptyUrl));
+    try testing.expectEqualStrings("ERR|url_too_large\n", errorWireMessage(error.UrlTooLarge));
+    try testing.expectEqualStrings("ERR|url_scheme_not_allowed\n", errorWireMessage(error.UrlSchemeNotAllowed));
+    try testing.expectEqualStrings("ERR|invalid_url\n", errorWireMessage(error.InvalidUrl));
+    try testing.expectEqualStrings("ERR|webview2_runtime_missing\n", errorWireMessage(error.WebView2RuntimeMissing));
+    try testing.expect(std.mem.startsWith(u8, errorWireMessage(error.InvalidWebUsage), "ERR|usage: SET_TAB_WEB|"));
+}
+
+test "isUsableBrowserVersion: empty and 0.0.0.0 mean no WebView2 Runtime" {
+    const cases = [_]struct { v: []const u8, ok: bool }{
+        .{ .v = "131.0.2903.70", .ok = true },
+        .{ .v = " 158.0.4370.61 ", .ok = true },
+        .{ .v = "", .ok = false },
+        .{ .v = "  ", .ok = false },
+        .{ .v = "0.0.0.0", .ok = false },
+        .{ .v = "0.0.0.0\r\n", .ok = false },
+    };
+    for (cases) |c| try testing.expectEqual(c.ok, isUsableBrowserVersion(c.v));
+}
+
+test "webView2RuntimeOverride: missing/present force the answer, anything else detects" {
+    const cases = [_]struct { v: ?[]const u8, want: ?bool }{
+        .{ .v = null, .want = null },
+        .{ .v = "", .want = null },
+        .{ .v = "auto", .want = null },
+        .{ .v = "missing", .want = false },
+        .{ .v = "MISSING", .want = false },
+        .{ .v = " missing\n", .want = false },
+        .{ .v = "present", .want = true },
+        .{ .v = "Present", .want = true },
+    };
+    for (cases) |c| try testing.expectEqual(c.want, webView2RuntimeOverride(c.v));
+}
+
+test "resolveWebSlotSize: auto fills the cap per edge, pixel sizes pass through" {
+    const edges = [_]Edge{ .right, .bottom };
+    const ratios = [_]f64{ MAX_IMAGE_RATIO, USER_MAX_RATIO };
+    const dims = [_]f64{ 1000.0, 2575.0, 0.0, std.math.nan(f64) };
+    var n: usize = 0;
+    for (edges) |edge| for (ratios) |ratio| for (dims) |w| for (dims) |h| {
+        const auto_sz = resolveWebSlotSize(.auto, edge, w, h, ratio);
+        const container = if (edge == .right) w else h;
+        const fallback = if (edge == .right) FALLBACK_WIDTH_DIP else FALLBACK_HEIGHT_DIP;
+        const valid = if (std.math.isFinite(container) and container > 0.0) container else fallback;
+        const want: u32 = @intFromFloat(@floor(valid * ratio));
+        try testing.expectEqual(SizeSpec{ .px = want }, auto_sz);
+        try testing.expectEqual(SizeSpec{ .px = 560 }, resolveWebSlotSize(.{ .px = 560 }, edge, w, h, ratio));
+        try testing.expectEqual(SizeSpec{ .px = 0 }, resolveWebSlotSize(.{ .px = 0 }, edge, w, h, ratio));
+        n += 1;
+    };
+    try testing.expectEqual(edges.len * ratios.len * dims.len * dims.len, n);
 }

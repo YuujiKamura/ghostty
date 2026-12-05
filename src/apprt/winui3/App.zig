@@ -2855,6 +2855,11 @@ pub fn drainTabSlots(self: *App) void {
                 img.paths_utf8.len,
                 if (img.paths_utf8.len > 0) img.paths_utf8[0] else "",
             }),
+            .web => |w| log.info("drainTabSlots: applied tab_id=t_{d:0>3} edge={s} kind=web url={s}", .{
+                entry.tab_id,
+                entry.edge.name(),
+                w.url_utf8,
+            }),
             .clear => {},
         }
     }

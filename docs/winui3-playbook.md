@@ -197,6 +197,46 @@ Check:
 - generator truth in `win-zig-bindgen`
 - exception boundary before editing `com_native.zig`
 
+### 4. WebView2 shows a blank page and never starts a browser process
+
+Seen 2026-12-05 (Windows App SDK 1.6.250108002, WebView2 SDK 1.0.2651.64,
+XAML Islands host) while adding `SET_TAB_WEB`.
+
+Symptom:
+
+- the `WebView2` element is in the tree and sized, but stays blank
+- `EnsureCoreWebView2Async` returns S_OK and the operation stays `Started` forever
+- no `msedgewebview2.exe` child process, the user data folder stays empty
+- nothing is logged; the control swallows the failure
+
+Cause:
+
+- `Microsoft.Web.WebView2.Core.dll` is not next to `ghostty.exe`. WinUI's
+  activation fallback loads it by DLL name, which does not see the
+  `SetDllDirectory`/package paths, so `CoreWebView2Environment` is never created.
+  Upstream reports: microsoft/microsoft-ui-xaml#12158, #7201.
+
+Fix in this repo:
+
+- `xaml/prebuilt/runtime/x64/Microsoft.Web.WebView2.Core.dll` (from NuGet
+  `microsoft.web.webview2/1.0.2651.64/runtimes/win-x64/native_uap/`, the version
+  Windows App SDK 1.6 depends on) is copied into `bin/` by `build-winui3.sh`
+  with the other runtime DLLs. Bump it together with the Windows App SDK.
+- Before queueing a web preview the control plane calls
+  `CoreWebView2Environment.GetAvailableBrowserVersionString()` (Microsoft's
+  recommended runtime check; registry keys can be missing for per-user
+  installs). No runtime -> `ERR|webview2_runtime_missing`, nothing is created.
+  `GHOSTTY_WEBVIEW2_RUNTIME=missing|present` overrides the check for tests.
+- The WebView2 profile stays in WebView2's default place (next to the exe).
+  Signing in to Google inside WebView2 is out of scope: Google refuses sign-in
+  from embedded browsers, so only pages that need no sign-in are targeted
+  (published `/pub` / `/embed` decks, "anyone with the link" `/preview`).
+
+Check:
+
+- `python tests/winui3/run_smoke.py --only tabslot-web` (render, page turn by
+  tap, scroll, and the no-runtime path)
+
 ## Working Rules For Future Agents
 
 1. Read this playbook first for WinUI3 work.

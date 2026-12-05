@@ -3,14 +3,21 @@
 Python port of the core of run-all-tests.ps1 (lifecycle, IME overlay, drag
 bar, window ops, CP roundtrip, CP input, input tab routing) plus a generated
 matrix for the tab-slot control-plane commands (SET_TAB_IMAGE / SET_TAB_SLOT /
-SET_TAB_LABEL / SET_TAB_ACCENT).
+SET_TAB_LABEL / SET_TAB_ACCENT / SET_TAB_WEB).
 
 Why it exists: run-all-tests.ps1 needs pwsh, and pwsh cannot start while the
 AMSI provider (Defender) is wedged. This runner uses only the Python standard
 library (ctypes) so the same checks still run in that state.
 
 Usage: python tests/winui3/run_smoke.py [--exe PATH] [--only NAME,NAME]
-                                        [--keep-open]
+                                        [--keep-open] [--foreground]
+
+By default everything runs in the background: the Ghostty window is shown
+without activation beyond the right edge of the virtual screen, at the bottom
+of the z-order (UI Automation needs a shown window), so the person using the
+PC never sees it. Tests that must put the window on screen (window move/minimize,
+touch-injected splitter drags and close taps) only run with --foreground and
+are reported as SKIP otherwise.
 Exit code = number of failed tests.
 """
 
@@ -18,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.server
 import ctypes
 import ctypes.wintypes as wt
 import itertools
@@ -334,7 +342,72 @@ def uia_find_by_name(hwnd, name: str):
             return r
     return None
 
+def _uia():
+    try:
+        import comtypes.client as cc
+        cc.GetModule("UIAutomationCore.dll")
+        from comtypes.gen import UIAutomationClient as UIA
+    except ImportError as e:  # pragma: no cover - environment
+        raise TestFailure(f"comtypes is required for UIA lookups: {e}")
+    return cc.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation), UIA
+
+
+def uia_root(hwnd):
+    uia, _ = _uia()
+    return uia, uia.ElementFromHandle(hwnd)
+
+
+def uia_find(uia, root, name: str):
+    """First descendant whose UIA Name is `name` (works on a hidden window)."""
+    el = root.FindFirst(4, uia.CreatePropertyCondition(30005, name))  # TreeScope_Descendants, UIA_NamePropertyId
+    return el if el else None
+
+
+def uia_invoke(el) -> None:
+    _, UIA = _uia()
+    pat = el.GetCurrentPattern(10000)  # UIA_InvokePatternId
+    if not pat:
+        raise TestFailure("element has no Invoke pattern")
+    pat.QueryInterface(UIA.IUIAutomationInvokePattern).Invoke()
+
+
+def uia_top(el) -> int:
+    return int(el.CurrentBoundingRectangle.top)
+
+
+def uia_scroll_into_view(el) -> None:
+    _, UIA = _uia()
+    pat = el.GetCurrentPattern(10017)  # UIA_ScrollItemPatternId
+    if not pat:
+        raise TestFailure("element has no ScrollItem pattern")
+    pat.QueryInterface(UIA.IUIAutomationScrollItemPattern).ScrollIntoView()
+
 # ------------------------------------------------------------------ fixtures
+
+# Web preview fixture: a "slide" area that goes to the next slide on every tap
+# (page turning, like a published Google Slides deck), followed by tall solid
+# colour bands so a scroll changes the pixel under a fixed point. Colours stay
+# clear of the splitter grip colour.
+WEB_SLIDE_RGBS = [(0x20, 0x50, 0xC0), (0x20, 0xC0, 0x50), (0xC0, 0x50, 0x20)]
+WEB_FIXTURE_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:0}
+.b{height:420px}
+#btn{display:block;width:100%;height:300px;border:0;background:#2050C0}
+</style></head><body>
+<button id="btn" aria-label="slide 1" onclick="var c=['#2050C0','#20C050','#C05020'];var n=((+this.dataset.n||0)+1)%3;this.dataset.n=n;this.style.background=c[n];this.setAttribute('aria-label','slide '+(n+1))"></button>
+<div class="b" style="background:#C03020"></div><div class="b" style="background:#E0C020"></div>
+<div class="b" style="background:#8020C0"></div><div class="b" style="background:#20B0B0"></div>
+<div class="b" style="background:#F08080"></div><div class="b" style="background:#606000"></div>
+<div class="b" style="background:#C03020"></div><div class="b" style="background:#E0C020"></div>
+<button aria-label="page end" style="display:block;width:100%;height:40px;border:0;background:#303030"></button>
+</body></html>
+"""
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):  # keep the suite output readable
+        pass
+
 
 def write_png(path: Path, w: int, h: int, rgb: tuple[int, int, int]) -> None:
     row = b"\x00" + bytes(rgb) * w
@@ -361,11 +434,18 @@ class Suite:
         self.pipe = None
         self.deckpilot = shutil.which("deckpilot")
         self.fixtures = Path(tempfile.mkdtemp(prefix="ghostty-smoke-"))
+        self.web = None  # local http server for SET_TAB_WEB pages (started on demand)
 
     # -- harness
-    def run(self, name: str, fn, attempts: int = 2) -> None:
+    def run(self, name: str, fn, attempts: int = 2, foreground: bool = False) -> None:
         if self.only and name not in self.only and not any(name.startswith(o) for o in self.only):
             print(f"  SKIP: {name}")
+            return
+        if foreground and not self.args.foreground:
+            # Needs the window on screen (touch input / window moves): never
+            # done silently, so it is counted as SKIP, not PASS.
+            print(f"\n--- {name} ---\n  SKIP: {name} (needs --foreground: puts the window on screen)", flush=True)
+            self.results.append({"Name": name, "Status": "SKIP", "Time": 0, "Error": "needs --foreground"})
             return
         print(f"\n--- {name} ---", flush=True)
         t0 = time.monotonic()
@@ -426,6 +506,7 @@ class Suite:
             raise SystemExit(f"ghostty.exe not found at {exe}; build first with ./build-winui3.sh")
         env = dict(os.environ, GHOSTTY_CONTROL_PLANE="1", KS_NO_ACTIVATE="1")
         print(f"=== Launching {exe} ===", flush=True)
+        self.exe = exe
         self.proc = subprocess.Popen([str(exe)], env=env)
 
         def find():
@@ -438,7 +519,20 @@ class Suite:
 
         self.hwnd = wait_for(find, 15, "Ghostty top-level window")
         print(f"  Window ready: HWND=0x{int(self.hwnd):X} class={class_name(self.hwnd)}")
+        if not self.args.foreground:
+            self._park_offscreen()
         time.sleep(0.5)
+
+    def _park_offscreen(self) -> None:
+        """Show the window without activating it, beyond the right edge of the
+        virtual screen and at the bottom of the z-order. A hidden window exposes
+        no XAML/WebView2 content to UI Automation, an off-screen visible one
+        does, and the person using the PC never sees it."""
+        vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)  # SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN
+        vw = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+        HWND_BOTTOM = wt.HWND(1)
+        user32.SetWindowPos(self.hwnd, HWND_BOTTOM, vx + vw + 200, vy, 1600, 1000, 0x0010 | 0x0040)  # NOACTIVATE|SHOWWINDOW
+        print(f"  Parked off-screen at x={vx + vw + 200} (background mode)")
 
     def stop(self) -> None:
         if not self.alive():
@@ -681,13 +775,154 @@ class Suite:
         before = self._applied_count()
         if kind == "image":
             req = f"SET_TAB_IMAGE|{tab}|{edge}|auto|{b64(chr(10).join(self._pages(2)))}|{b64('chrome test')}"
+        elif kind == "web":
+            req = f"SET_TAB_WEB|{tab}|{edge}|auto|{b64(self._web_url())}|{b64('chrome test')}"
         else:
             xaml = '<TextBlock xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Text="chrome test"/>'
             req = f"SET_TAB_SLOT|{tab}|{edge}|300|{b64(xaml)}"
         resp = cp_request(self.pipe, req).strip()
         check(resp.startswith("OK|"), f"show {kind} on {edge}: {resp}")
         wait_for(lambda: self._applied_count() > before, 5, f"{kind} {edge} applied")
-        time.sleep(0.8)  # layout + image decode
+        time.sleep(2.0 if kind == "web" else 0.8)  # layout + image decode / page load
+
+    # -- web previews (SET_TAB_WEB), served from a local http server so no
+    # network is needed and the page content is known pixel by pixel
+    def _web_url(self, page: str = "web.html") -> str:
+        if self.web is None:
+            import functools
+            import threading
+
+            (self.fixtures / "web.html").write_text(WEB_FIXTURE_HTML, "utf-8")
+            handler = functools.partial(_QuietHandler, directory=str(self.fixtures))
+            self.web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=self.web.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self.web.server_address[1]}/{page}"
+
+    def t_tab_web_matrix(self):
+        self.ensure_session()
+        url = self._web_url()
+        _, active = list_tabs(self.pipe)
+        tabs = {"active": str(active)}
+        tid = next((tok for ln in cp_request(self.pipe, "LIST_TABS").splitlines()[1:] for tok in ln.split("|") if tok.startswith("t_")), None)
+        if tid:
+            tabs["by_id"] = f"id={tid}"
+        n = 0
+        for (tab_kind, tab_sel), edge, size, cap, clear_via in itertools.product(
+            tabs.items(), ["right", "bottom"], ["560", "auto"], [None, "web caption"], ["web", "image"]
+        ):
+            label = f"web tab={tab_kind} edge={edge} size={size} caption={cap is not None} clear={clear_via}"
+            before = self.log_text().count("kind=web url=")
+            req = f"SET_TAB_WEB|{tab_sel}|{edge}|{size}|{b64(url)}"
+            if cap is not None:
+                req += f"|{b64(cap)}"
+            resp = cp_request(self.pipe, req).strip()
+            check(resp.startswith("OK|") and f"edge={edge}" in resp and "kind=web" in resp, f"{label}: {resp}")
+            wait_for(lambda: self.log_text().count("kind=web url=") > before, 5, f"{label} applied on UI thread")
+            clr = cp_request(self.pipe, f"SET_TAB_{'WEB' if clear_via == 'web' else 'IMAGE'}|{tab_sel}|{edge}|0|clear").strip()
+            check(clr.startswith("OK|") and "kind=clear" in clr, f"{label}: clear -> {clr}")
+            check(self.alive(), f"{label}: process alive")
+            n += 1
+        print(f"  web matrix: {n} combinations")
+
+    def t_tab_web_no_runtime(self):
+        """On a PC without the WebView2 Runtime, only the web preview fails (ERR)
+        and Ghostty keeps running. The missing runtime is forced with
+        GHOSTTY_WEBVIEW2_RUNTIME=missing in a second, separate instance."""
+        env = dict(os.environ, GHOSTTY_CONTROL_PLANE="1", KS_NO_ACTIVATE="1", GHOSTTY_WEBVIEW2_RUNTIME="missing",
+                   GHOSTTY_INSTANCE_ID=os.environ.get("GHOSTTY_INSTANCE_ID", "smoke") + "-noruntime")
+        proc = subprocess.Popen([str(self.exe)], env=env)
+        try:
+            def probe():
+                try:
+                    out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, timeout=10).stdout
+                    return next((s["name"] for s in json.loads(out or "[]") if s.get("pid") == proc.pid and s.get("name")), None)
+                except (subprocess.SubprocessError, json.JSONDecodeError):
+                    return None
+            session = wait_for(probe, 25, f"deckpilot to list no-runtime PID {proc.pid}", 0.5)
+            pipe = rf"\\.\pipe\ghostty-winui3-{session}-{proc.pid}"
+            for edge, size in itertools.product(["right", "bottom"], ["560", "auto"]):
+                resp = cp_request(pipe, f"SET_TAB_WEB|0|{edge}|{size}|{b64(self._web_url())}").strip()
+                check(resp.startswith("ERR|webview2_runtime_missing"), f"no runtime edge={edge} size={size}: {resp}")
+            resp = cp_request(pipe, "SET_TAB_WEB|0|right|0|clear").strip()
+            check(resp.startswith("OK|") and "kind=clear" in resp, f"no runtime: clear still works: {resp}")
+            resp = cp_request(pipe, f"SET_TAB_IMAGE|0|right|560|{b64(self._pages(1)[0])}").strip()
+            check(resp.startswith("OK|") and "kind=image" in resp, f"no runtime: image preview still works: {resp}")
+            time.sleep(1.0)
+            check(proc.poll() is None, "no runtime: Ghostty still running")
+            resp = cp_request(pipe, "CAPABILITIES").strip()
+            check(resp.startswith("OK|"), "no runtime: control plane still answers")
+        finally:
+            for h in top_windows_of(proc.pid):
+                if class_name(h) == "GhosttyWindow":
+                    user32.PostMessageW(h, WM_CLOSE, 0, 0)
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def t_tab_web_errors(self):
+        self.ensure_session()
+        good = self._web_url()
+        cases = [
+            ("file scheme", b64("file:///C:/Windows/win.ini"), "ERR|url_scheme_not_allowed"),
+            ("javascript scheme", b64("javascript:alert(1)"), "ERR|url_scheme_not_allowed"),
+            ("data scheme", b64("data:text/html,hi"), "ERR|url_scheme_not_allowed"),
+            ("ftp scheme", b64("ftp://example.com/"), "ERR|url_scheme_not_allowed"),
+            ("relative", b64("web.html"), "ERR|url_scheme_not_allowed"),
+            ("user info", b64("https://user@example.com/"), "ERR|invalid_url"),
+            ("space", b64("https://example.com/a b"), "ERR|invalid_url"),
+            ("quote", b64('https://example.com/"x'), "ERR|invalid_url"),
+            ("no host", b64("https://"), "ERR|invalid_url"),
+            ("non-ascii", b64("https://example.com/日本"), "ERR|invalid_url"),
+            ("too long", b64("https://example.com/" + "a" * 5000), "ERR|url_too_large"),
+            ("bad base64", "!!!", "ERR|invalid_base64"),
+            ("empty", "", "ERR|empty_url"),
+        ]
+        for edge, (name, payload, want) in itertools.product(["right", "bottom"], cases):
+            resp = cp_request(self.pipe, f"SET_TAB_WEB|0|{edge}|560|{payload}").strip()
+            check(resp.startswith(want), f"web error {name} edge={edge}: {resp}")
+        for name, req, want in [
+            ("bad edge", f"SET_TAB_WEB|0|left|560|{b64(good)}", "ERR|invalid_edge"),
+            ("bad size", f"SET_TAB_WEB|0|right|abc|{b64(good)}", "ERR|invalid_size"),
+            ("missing tab", f"SET_TAB_WEB|99|right|560|{b64(good)}", "ERR|"),
+            ("short usage", "SET_TAB_WEB|0|right", "ERR|usage: SET_TAB_WEB"),
+            ("bad caption", f"SET_TAB_WEB|0|right|560|{b64(good)}|@@@@", "ERR|invalid_base64"),
+        ]:
+            resp = cp_request(self.pipe, req).strip()
+            check(resp.startswith(want), f"web error {name}: {resp}")
+        caps = cp_request(self.pipe, "CAPABILITIES")
+        check("SET_TAB_WEB" in caps and "tab_web" in caps, "CAPABILITIES advertises SET_TAB_WEB")
+        check(self.alive(), "process alive after web error matrix")
+
+    def t_tab_web_interact(self):
+        """The live page turns slides on click and scrolls, driven through UI
+        Automation (Invoke / Scroll patterns) so the window never has to be on
+        screen or receive real input."""
+        self.ensure_session()
+        _, active = list_tabs(self.pipe)
+        for e in ("right", "bottom"):
+            cp_request(self.pipe, f"SET_TAB_IMAGE|{active}|{e}|0|clear")
+        for edge in ("right", "bottom"):
+            self._show_slot(active, edge, "web")
+            uia, root = uia_root(self.hwnd)
+            # 1) Rendered: the page's slide button is in the accessibility tree.
+            slide = wait_for(lambda: uia_find(uia, root, name="slide 1"), 15, f"{edge}: page loaded (slide 1)")
+            check(True, f"{edge}: page rendered, slide 1 present")
+            # 2) Page turning: clicking the slide goes to the next one.
+            for n in (2, 3, 1):
+                uia_invoke(slide)
+                slide = wait_for(lambda n=n: uia_find(uia, root, name=f"slide {n}"), 6, f"{edge}: slide {n} after click")
+                check(True, f"{edge}: click turned the page to slide {n}")
+            # 3) Scroll: bring the end of the page into view; the slide at the
+            # top moves up by the scrolled distance.
+            before = uia_top(slide)
+            end = wait_for(lambda: uia_find(uia, root, name="page end"), 6, f"{edge}: page end element")
+            uia_scroll_into_view(end)
+            after = wait_for(lambda: (t := uia_top(slide)) < before - 200 and t, 6, f"{edge}: page scrolled")
+            check(True, f"{edge}: page scrolled (slide top {before} -> {after} px)")
+            clr = cp_request(self.pipe, f"SET_TAB_WEB|{active}|{edge}|0|clear").strip()
+            check(clr.startswith("OK|") and "kind=clear" in clr, f"{edge}: clear -> {clr}")
+        check(self.alive(), "process alive after web interaction")
 
     def _grip(self, edge: str):
         return wait_for(lambda: find_grip(self.hwnd, edge), 4, f"{edge} splitter grip on screen")
@@ -704,7 +939,7 @@ class Suite:
         scale = user32.GetDpiForWindow(self.hwnd) / 96.0
         try:
             n = 0
-            for edge, kind, action in itertools.product(["right", "bottom"], ["image", "xaml"], ["close", "grow", "shrink"]):
+            for edge, kind, action in itertools.product(["right", "bottom"], ["image", "xaml", "web"], ["close", "grow", "shrink"]):
                 label = f"chrome edge={edge} kind={kind} action={action}"
                 for e in ("right", "bottom"):
                     cp_request(self.pipe, f"SET_TAB_IMAGE|{active}|{e}|0|clear")
@@ -713,7 +948,9 @@ class Suite:
                 wr = window_rect(self.hwnd)
                 if action == "close":
                     closes_before = self.log_text().count(f"closed by user edge={edge}")
-                    r = wait_for(lambda: uia_find_by_name(self.hwnd, ""), 4, "close glyph via UIA")
+                    # AutomationProperties.Name of the close button (tab_slot.zig closeButtonXaml);
+                    # with a WebView2 in the slot UIA no longer exposes the glyph text itself.
+                    r = wait_for(lambda: uia_find_by_name(self.hwnd, "Close preview"), 10, "close button via UIA")
                     touch_tap((r.left + r.right) // 2, (r.top + r.bottom) // 2)
                     wait_for(lambda: self.log_text().count(f"closed by user edge={edge}") > closes_before, 4, f"{label}: close logged")
                     time.sleep(0.4)
@@ -757,7 +994,7 @@ class Suite:
             self.run("phase1-lifecycle", self.t_lifecycle)
             self.run("test-02b-ime-overlay", self.t_ime_overlay)
             self.run("test-02c-drag-bar", self.t_drag_bar)
-            self.run("test-03-window-ops", self.t_window_ops)
+            self.run("test-03-window-ops", self.t_window_ops, foreground=True)
             self.run("phase2-session-detect", self.t_session_detect)
             self.run("phase2-send-show-roundtrip", self.t_send_show)
             self.run("phase3-ascii-input", self.t_ascii)
@@ -766,20 +1003,27 @@ class Suite:
             self.run("tabslot-image-errors", self.t_tab_image_errors, attempts=1)
             self.run("tabslot-xaml", self.t_tab_slot_xaml, attempts=1)
             self.run("tabslot-label-accent", self.t_tab_label_accent, attempts=1)
-            self.run("tabslot-chrome-matrix", self.t_slot_chrome_matrix, attempts=1)
+            self.run("tabslot-web-matrix", self.t_tab_web_matrix, attempts=1)
+            self.run("tabslot-web-errors", self.t_tab_web_errors, attempts=1)
+            self.run("tabslot-web-interact", self.t_tab_web_interact, attempts=1)
+            self.run("tabslot-web-no-runtime", self.t_tab_web_no_runtime, attempts=1)
+            self.run("tabslot-chrome-matrix", self.t_slot_chrome_matrix, attempts=1, foreground=True)
             self.run("tabslot-capture-preview", self.t_capture_preview, attempts=1)
         finally:
             if self.args.keep_open:
                 print(f"  keeping Ghostty open (pid={self.proc.pid}, session={self.session})")
             else:
                 self.stop()
+                if self.web is not None:
+                    self.web.shutdown()
             shutil.rmtree(self.fixtures, ignore_errors=True) if not self.args.keep_open else None
         passed = sum(r["Status"] == "PASS" for r in self.results)
         failed = sum(r["Status"] == "FAIL" for r in self.results)
+        skipped = sum(r["Status"] == "SKIP" for r in self.results)
         print("\n============================================")
         for r in self.results:
             print(f"  [{r['Status']}] {r['Name']} ({r['Time']}ms)" + (f"\n         {r['Error']}" if r["Error"] else ""))
-        print(f"  {passed}/{len(self.results)} passed, {failed} failed")
+        print(f"  {passed}/{len(self.results)} passed, {failed} failed, {skipped} skipped (foreground-only)")
         print("============================================")
         return failed
 
@@ -789,6 +1033,8 @@ def main() -> int:
     ap.add_argument("--exe")
     ap.add_argument("--only", help="comma-separated test names or prefixes")
     ap.add_argument("--keep-open", action="store_true", help="leave Ghostty running for visual review")
+    ap.add_argument("--foreground", action="store_true",
+                    help="also run tests that put the window on screen (touch input, window moves)")
     return Suite(ap.parse_args()).main()
 
 
