@@ -1,0 +1,1818 @@
+//! Dynamic read-only vector GUI slot support for WinUI 3 tabs (`SET_TAB_SLOT`).
+//!
+//! Architecture:
+//! - Pure logic (protocol parsing, XAML pre-validation, 40% size clamping,
+//!   and `(tab_id, edge)` coalescing queue) has zero COM/WinRT dependencies and
+//!   is exhaustively unit-tested.
+//! - UI-thread COM helpers (`SurfaceSlots`) wrap the existing `surface_grid`
+//!   inside an `outer_grid` without modifying `xaml/Surface.xaml` or disturbing
+//!   `surface_grid`'s pointer coordinate space or `SET_TAB_ACCENT` border.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const com = @import("com.zig");
+const gen = @import("com_generated.zig");
+const winrt = @import("winrt.zig");
+
+const log = std.log.scoped(.winui3_tab_slot);
+
+/// Maximum allowed decoded XAML payload size (32 KiB).
+pub const MAX_XAML_BYTES: usize = 32 * 1024;
+/// Maximum allowed Base64 field length (32 KiB encodes to 43,692 bytes).
+pub const MAX_B64_BYTES: usize = 45 * 1024;
+/// Maximum fraction of the container dimension an XAML slot may occupy (40%).
+pub const MAX_RATIO: f64 = 0.40;
+/// Maximum fraction of the container dimension an image preview slot may occupy (55%).
+pub const MAX_IMAGE_RATIO: f64 = 0.55;
+/// Maximum allowed decoded local image path length (bytes).
+pub const MAX_IMAGE_PATH_BYTES: usize = 4096;
+/// Maximum allowed Base64-encoded image path length (bytes).
+pub const MAX_IMAGE_PATH_B64_BYTES: usize = 6 * 1024;
+/// Maximum allowed decoded image caption length (bytes).
+pub const MAX_IMAGE_CAPTION_BYTES: usize = 512;
+/// Maximum allowed Base64-encoded image caption length (bytes).
+pub const MAX_IMAGE_CAPTION_B64_BYTES: usize = 1024;
+/// Maximum allowed decoded pinned tab label length (bytes).
+pub const MAX_TAB_LABEL_BYTES: usize = 128;
+/// Maximum allowed Base64-encoded pinned tab label length (bytes).
+pub const MAX_TAB_LABEL_B64_BYTES: usize = 256;
+/// Maximum distinct `(tab_id, edge)` entries retained in the pending queue.
+pub const MAX_PENDING_SLOTS: usize = 64;
+/// Fallback container dimensions (DIP) when actual layout size is not yet known.
+pub const FALLBACK_WIDTH_DIP: f64 = 800.0;
+pub const FALLBACK_HEIGHT_DIP: f64 = 600.0;
+
+pub const Edge = enum(u8) {
+    right = 0,
+    bottom = 1,
+
+    pub fn parse(raw: []const u8) ?Edge {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "right")) return .right;
+        if (std.ascii.eqlIgnoreCase(s, "bottom")) return .bottom;
+        return null;
+    }
+
+    pub fn name(self: Edge) []const u8 {
+        return switch (self) {
+            .right => "right",
+            .bottom => "bottom",
+        };
+    }
+};
+
+pub const SizeSpec = union(enum) {
+    auto,
+    px: u32,
+
+    pub fn parse(raw: []const u8) ?SizeSpec {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len == 0) return null;
+        if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+        const val = std.fmt.parseInt(u32, s, 10) catch return null;
+        return .{ .px = val };
+    }
+};
+
+pub const ClampedTrack = struct {
+    grid_unit_type: i32,
+    value: f64,
+    max_dip: f64,
+};
+
+/// Compute Grid track length and MaxWidth/MaxHeight bounded to at most 40%
+/// of the container dimension (default for `SET_TAB_SLOT`).
+pub fn computeTrack(spec: SizeSpec, container_dip: f64, fallback_dip: f64) ClampedTrack {
+    return computeTrackWithRatio(spec, container_dip, fallback_dip, MAX_RATIO);
+}
+
+/// Compute Grid track length and MaxWidth/MaxHeight bounded to `max_ratio`
+/// (e.g. `MAX_RATIO` 40% for XAML slots, `MAX_IMAGE_RATIO` 55% for image previews).
+pub fn computeTrackWithRatio(spec: SizeSpec, container_dip: f64, fallback_dip: f64, max_ratio: f64) ClampedTrack {
+    const valid_container = if (std.math.isFinite(container_dip) and container_dip > 0.0)
+        container_dip
+    else
+        fallback_dip;
+    const clamped_ratio = @min(@max(max_ratio, 0.05), 0.90);
+    const max_dip = @max(1.0, @floor(valid_container * clamped_ratio));
+    return switch (spec) {
+        .auto => .{
+            .grid_unit_type = com.GridUnitType.Auto,
+            .value = 1.0,
+            .max_dip = max_dip,
+        },
+        .px => |requested| blk: {
+            if (requested == 0) {
+                break :blk .{
+                    .grid_unit_type = com.GridUnitType.Pixel,
+                    .value = 0.0,
+                    .max_dip = 0.0,
+                };
+            }
+            const clamped = @min(@as(f64, @floatFromInt(requested)), max_dip);
+            break :blk .{
+                .grid_unit_type = com.GridUnitType.Pixel,
+                .value = clamped,
+                .max_dip = max_dip,
+            };
+        },
+    };
+}
+
+pub const ValidationError = error{
+    EmptyXaml,
+    TooLarge,
+    InvalidUtf8,
+    NullByte,
+    MalformedMarkup,
+    DoctypeForbidden,
+    XClassForbidden,
+    EventAttributeForbidden,
+    UriSchemeForbidden,
+    ForbiddenElement,
+};
+
+/// Pre-validate external XAML before handing it to `XamlReader.Load`.
+///
+/// Rejects:
+/// - Empty or >32 KiB payloads, NUL bytes, invalid UTF-8
+/// - `<!DOCTYPE` / `<!ENTITY` declarations
+/// - `x:Class` attributes
+/// - Code-behind event handler attributes (`Click=`, `Tapped=`, `Loaded=`, etc.)
+/// - External/local URI schemes (`http:`, `https:`, `file:`, `ftp:`,
+///   `ms-appx:`, `ms-appdata:`, `ms-resource:`, `javascript:`, `data:`)
+///   outside standard Microsoft XAML `xmlns` declarations
+/// - Heavy/active host elements (`WebView`, `WebView2`, `MediaPlayerElement`, `MediaElement`)
+pub fn validateXaml(xaml: []const u8) ValidationError!void {
+    if (xaml.len == 0) return error.EmptyXaml;
+    if (xaml.len > MAX_XAML_BYTES) return error.TooLarge;
+    if (std.mem.indexOfScalar(u8, xaml, 0) != null) return error.NullByte;
+    if (!std.unicode.utf8ValidateSlice(xaml)) return error.InvalidUtf8;
+
+    const trimmed = std.mem.trim(u8, xaml, " \t\r\n");
+    if (trimmed.len < 3 or trimmed[0] != '<' or trimmed[trimmed.len - 1] != '>') {
+        return error.MalformedMarkup;
+    }
+
+    var i: usize = 0;
+    while (i < trimmed.len) {
+        const lt = std.mem.indexOfScalarPos(u8, trimmed, i, '<') orelse break;
+        if (lt + 1 >= trimmed.len) return error.MalformedMarkup;
+
+        // Comment: <!-- ... -->
+        if (std.mem.startsWith(u8, trimmed[lt..], "<!--")) {
+            const end_comment = std.mem.indexOfPos(u8, trimmed, lt + 4, "-->") orelse return error.MalformedMarkup;
+            i = end_comment + 3;
+            continue;
+        }
+        // CDATA: <![CDATA[ ... ]]>
+        if (std.mem.startsWith(u8, trimmed[lt..], "<![CDATA[")) {
+            const end_cdata = std.mem.indexOfPos(u8, trimmed, lt + 9, "]]>") orelse return error.MalformedMarkup;
+            if (containsForbiddenUriScheme(trimmed[lt + 9 .. end_cdata])) return error.UriSchemeForbidden;
+            i = end_cdata + 3;
+            continue;
+        }
+        // Processing instruction <? ... ?>
+        if (trimmed[lt + 1] == '?') {
+            const end_pi = std.mem.indexOfPos(u8, trimmed, lt + 2, "?>") orelse return error.MalformedMarkup;
+            i = end_pi + 2;
+            continue;
+        }
+        // Markup declaration <!DOCTYPE / <!ENTITY / etc.
+        if (trimmed[lt + 1] == '!') {
+            return error.DoctypeForbidden;
+        }
+        // Closing tag </...>
+        if (trimmed[lt + 1] == '/') {
+            const gt = std.mem.indexOfScalarPos(u8, trimmed, lt + 2, '>') orelse return error.MalformedMarkup;
+            i = gt + 1;
+            continue;
+        }
+
+        // Opening or self-closing tag: parse element name.
+        var pos = lt + 1;
+        const name_start = pos;
+        while (pos < trimmed.len and isXmlNameChar(trimmed[pos])) : (pos += 1) {}
+        if (pos == name_start) return error.MalformedMarkup;
+        const elem_name = trimmed[name_start..pos];
+        if (isForbiddenElement(elem_name)) return error.ForbiddenElement;
+
+        // Scan attributes until '>'.
+        while (pos < trimmed.len) {
+            while (pos < trimmed.len and isAsciiSpace(trimmed[pos])) : (pos += 1) {}
+            if (pos >= trimmed.len) return error.MalformedMarkup;
+            if (trimmed[pos] == '>') {
+                pos += 1;
+                break;
+            }
+            if (trimmed[pos] == '/' and pos + 1 < trimmed.len and trimmed[pos + 1] == '>') {
+                pos += 2;
+                break;
+            }
+
+            const attr_start = pos;
+            while (pos < trimmed.len and isXmlNameChar(trimmed[pos])) : (pos += 1) {}
+            if (pos == attr_start) return error.MalformedMarkup;
+            const attr_name = trimmed[attr_start..pos];
+
+            if (isXClassAttr(attr_name)) return error.XClassForbidden;
+            if (isForbiddenEventAttr(attr_name)) return error.EventAttributeForbidden;
+
+            while (pos < trimmed.len and isAsciiSpace(trimmed[pos])) : (pos += 1) {}
+            if (pos >= trimmed.len or trimmed[pos] != '=') return error.MalformedMarkup;
+            pos += 1;
+            while (pos < trimmed.len and isAsciiSpace(trimmed[pos])) : (pos += 1) {}
+            if (pos >= trimmed.len) return error.MalformedMarkup;
+
+            const quote = trimmed[pos];
+            if (quote != '"' and quote != '\'') return error.MalformedMarkup;
+            pos += 1;
+            const val_start = pos;
+            const val_end = std.mem.indexOfScalarPos(u8, trimmed, val_start, quote) orelse return error.MalformedMarkup;
+            const attr_val = trimmed[val_start..val_end];
+            pos = val_end + 1;
+
+            if (isXmlnsAttr(attr_name)) {
+                if (!isAllowedXmlnsValue(attr_val)) return error.UriSchemeForbidden;
+            } else {
+                if (containsForbiddenUriScheme(attr_val)) return error.UriSchemeForbidden;
+            }
+        }
+        i = pos;
+    }
+}
+
+fn isAsciiSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn isXmlNameChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == ':' or c == '.';
+}
+
+fn localName(name: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, name, ':')) |colon| {
+        return name[colon + 1 ..];
+    }
+    return name;
+}
+
+fn isXClassAttr(attr_name: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(attr_name, "x:Class")) return true;
+    // Also reject any namespace-prefixed `:Class` (e.g. `foo:Class`).
+    if (std.mem.indexOfScalar(u8, attr_name, ':')) |colon| {
+        return std.ascii.eqlIgnoreCase(attr_name[colon + 1 ..], "Class");
+    }
+    return false;
+}
+
+fn isXmlnsAttr(attr_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(attr_name, "xmlns") or
+        (attr_name.len > 6 and std.ascii.eqlIgnoreCase(attr_name[0..6], "xmlns:"));
+}
+
+fn isAllowedXmlnsValue(val: []const u8) bool {
+    const s = std.mem.trim(u8, val, " \t\r\n");
+    const allowed_exact = [_][]const u8{
+        "http://schemas.microsoft.com/winfx/2006/xaml/presentation",
+        "http://schemas.microsoft.com/winfx/2006/xaml",
+        "http://schemas.openxmlformats.org/markup-compatibility/2006",
+    };
+    for (allowed_exact) |ok| {
+        if (std.ascii.eqlIgnoreCase(s, ok)) return true;
+    }
+    if (s.len > 6 and std.ascii.eqlIgnoreCase(s[0..6], "using:")) {
+        const ns = s[6..];
+        if (std.ascii.startsWithIgnoreCase(ns, "Microsoft.UI.Xaml")) return true;
+    }
+    return false;
+}
+
+fn isForbiddenElement(elem_name: []const u8) bool {
+    const local = localName(elem_name);
+    const forbidden = [_][]const u8{
+        "WebView",
+        "WebView2",
+        "MediaPlayerElement",
+        "MediaElement",
+        "Frame",
+    };
+    for (forbidden) |f| {
+        if (std.ascii.eqlIgnoreCase(local, f)) return true;
+    }
+    return false;
+}
+
+fn isForbiddenEventAttr(attr_name: []const u8) bool {
+    // Attached events like UIElement.Tapped or PointerPressed also end with the event name.
+    const leaf = if (std.mem.lastIndexOfScalar(u8, attr_name, '.')) |dot|
+        attr_name[dot + 1 ..]
+    else
+        localName(attr_name);
+
+    const events = [_][]const u8{
+        "Click",
+        "Tapped",
+        "DoubleTapped",
+        "RightTapped",
+        "Holding",
+        "Loaded",
+        "Unloaded",
+        "Loading",
+        "SizeChanged",
+        "LayoutUpdated",
+        "PointerPressed",
+        "PointerMoved",
+        "PointerReleased",
+        "PointerEntered",
+        "PointerExited",
+        "PointerWheelChanged",
+        "PointerCaptureLost",
+        "PointerCanceled",
+        "KeyDown",
+        "KeyUp",
+        "PreviewKeyDown",
+        "PreviewKeyUp",
+        "CharacterReceived",
+        "GotFocus",
+        "LostFocus",
+        "GettingFocus",
+        "LosingFocus",
+        "TextChanged",
+        "SelectionChanged",
+        "ValueChanged",
+        "Checked",
+        "Unchecked",
+        "Indeterminate",
+        "Toggled",
+        "DragStarting",
+        "DropCompleted",
+        "DragEnter",
+        "DragLeave",
+        "DragOver",
+        "Drop",
+        "ImageOpened",
+        "ImageFailed",
+        "MediaFailed",
+        "MediaOpened",
+        "NavigationStarting",
+        "NavigationCompleted",
+        "ContextRequested",
+        "ContextCanceled",
+        "Scroll",
+        "Opened",
+        "Closed",
+        "Opening",
+        "Closing",
+        "Invoked",
+        "ManipulationStarted",
+        "ManipulationDelta",
+        "ManipulationCompleted",
+    };
+    for (events) |ev| {
+        if (std.ascii.eqlIgnoreCase(leaf, ev)) return true;
+    }
+    return false;
+}
+
+fn containsForbiddenUriScheme(value: []const u8) bool {
+    // Reject entity-encoded colons/schemes as well? Checking raw + decoded common schemes.
+    const schemes = [_][]const u8{
+        "http:",
+        "https:",
+        "file:",
+        "ftp:",
+        "ms-appx:",
+        "ms-appdata:",
+        "ms-resource:",
+        "javascript:",
+        "data:",
+    };
+    // Strip ASCII whitespace / control chars into a small sliding match so "ht\ntp:" cannot bypass.
+    var idx: usize = 0;
+    while (idx < value.len) : (idx += 1) {
+        if (!std.ascii.isAlphabetic(value[idx])) continue;
+        for (schemes) |scheme| {
+            if (matchesIgnoringControlAndSpace(value[idx..], scheme)) return true;
+        }
+    }
+    return false;
+}
+
+fn matchesIgnoringControlAndSpace(haystack: []const u8, needle: []const u8) bool {
+    var h: usize = 0;
+    var n: usize = 0;
+    while (n < needle.len) {
+        while (h < haystack.len and haystack[h] <= 0x20) : (h += 1) {}
+        if (h >= haystack.len) return false;
+        if (std.ascii.toLower(haystack[h]) != std.ascii.toLower(needle[n])) return false;
+        h += 1;
+        n += 1;
+    }
+    return true;
+}
+
+pub const ParseError = error{
+    InvalidUsage,
+    InvalidEdge,
+    InvalidSize,
+    PayloadTooLarge,
+    InvalidBase64,
+    OutOfMemory,
+} || ValidationError;
+
+pub const ParsedRequest = struct {
+    tab_selector: []const u8,
+    edge: Edge,
+    size: SizeSpec,
+    /// Owned decoded UTF-8 XAML bytes, or `null` when clearing the slot.
+    xaml_utf8: ?[]u8,
+
+    pub fn deinit(self: *ParsedRequest, allocator: Allocator) void {
+        if (self.xaml_utf8) |x| allocator.free(x);
+        self.xaml_utf8 = null;
+    }
+};
+
+/// Parse `SET_TAB_SLOT|<tab>|<edge>|<size>|<b64_xaml|clear>`.
+pub fn parseRequest(allocator: Allocator, req: []const u8) ParseError!ParsedRequest {
+    var it = std.mem.splitScalar(u8, req, '|');
+    const cmd = it.next() orelse return error.InvalidUsage;
+    if (!std.mem.eql(u8, cmd, "SET_TAB_SLOT")) return error.InvalidUsage;
+
+    const tab_sel = std.mem.trim(u8, it.next() orelse return error.InvalidUsage, " \t\r\n");
+    if (tab_sel.len == 0) return error.InvalidUsage;
+
+    const edge_str = it.next() orelse return error.InvalidUsage;
+    const edge = Edge.parse(edge_str) orelse return error.InvalidEdge;
+
+    const size_str = it.next() orelse return error.InvalidUsage;
+    const size = SizeSpec.parse(size_str) orelse return error.InvalidSize;
+
+    const payload_raw = std.mem.trim(u8, it.next() orelse return error.InvalidUsage, " \t\r\n");
+    // Reject unexpected extra `|` segments so malformed requests fail fast.
+    if (it.next() != null) return error.InvalidUsage;
+
+    const is_clear = payload_raw.len == 0 or
+        std.ascii.eqlIgnoreCase(payload_raw, "clear") or
+        std.ascii.eqlIgnoreCase(payload_raw, "none") or
+        (size == .px and size.px == 0);
+    if (is_clear) {
+        return .{
+            .tab_selector = tab_sel,
+            .edge = edge,
+            .size = .{ .px = 0 },
+            .xaml_utf8 = null,
+        };
+    }
+
+    if (payload_raw.len > MAX_B64_BYTES) return error.PayloadTooLarge;
+
+    const decoder = std.base64.standard.Decoder;
+    const decoded_len = decoder.calcSizeForSlice(payload_raw) catch return error.InvalidBase64;
+    if (decoded_len == 0) return error.EmptyXaml;
+    if (decoded_len > MAX_XAML_BYTES) return error.TooLarge;
+
+    const decoded = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(decoded);
+    decoder.decode(decoded, payload_raw) catch return error.InvalidBase64;
+
+    try validateXaml(decoded);
+
+    return .{
+        .tab_selector = tab_sel,
+        .edge = edge,
+        .size = size,
+        .xaml_utf8 = decoded,
+    };
+}
+
+pub const ImagePayload = struct {
+    path_utf8: []u8,
+    caption_utf8: ?[]u8 = null,
+
+    pub fn deinit(self: *ImagePayload, allocator: Allocator) void {
+        allocator.free(self.path_utf8);
+        if (self.caption_utf8) |c| allocator.free(c);
+        self.* = undefined;
+    }
+};
+
+pub const Payload = union(enum) {
+    clear,
+    xaml: []u8,
+    image: ImagePayload,
+
+    pub fn deinit(self: *Payload, allocator: Allocator) void {
+        switch (self.*) {
+            .clear => {},
+            .xaml => |buf| allocator.free(buf),
+            .image => |*img| img.deinit(allocator),
+        }
+        self.* = .clear;
+    }
+
+    pub fn maxRatio(self: Payload) f64 {
+        return switch (self) {
+            .image => MAX_IMAGE_RATIO,
+            .xaml, .clear => MAX_RATIO,
+        };
+    }
+
+    pub fn kindName(self: Payload) []const u8 {
+        return switch (self) {
+            .clear => "clear",
+            .xaml => "xaml",
+            .image => "image",
+        };
+    }
+};
+
+pub const ImageValidationError = error{
+    EmptyImagePath,
+    ImagePathTooLarge,
+    InvalidUtf8,
+    NullByte,
+    ControlCharForbidden,
+    ImagePathNotLocal,
+    ImageTraversalForbidden,
+    UnsupportedImageExtension,
+    ImageNotFound,
+    ImageNotAFile,
+    CaptionTooLarge,
+};
+
+pub const ParseImageError = ImageValidationError || error{
+    InvalidImageUsage,
+    InvalidEdge,
+    InvalidSize,
+    InvalidBase64,
+    OutOfMemory,
+};
+
+pub const ParsedImageRequest = struct {
+    tab_selector: []const u8,
+    edge: Edge,
+    size: SizeSpec,
+    /// `null` when clearing the slot (`clear` or `size == 0`).
+    image: ?ImagePayload,
+
+    pub fn deinit(self: *ParsedImageRequest, allocator: Allocator) void {
+        if (self.image) |*img| {
+            img.deinit(allocator);
+            self.image = null;
+        }
+    }
+};
+
+const allowed_image_extensions = [_][]const u8{
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".bmp",
+    ".webp",
+};
+
+/// Pure syntax validation for local image paths used by `SET_TAB_IMAGE`.
+///
+/// Strictly requires a Windows local drive-letter absolute path (`C:\...` or `C:/...`)
+/// ending in `.png`, `.jpg`, `.jpeg`, `.bmp`, or `.webp` (case-insensitive).
+/// Rejects `http:`, `https:`, `file:`, UNC paths (`\\server\...`, `//server/...`,
+/// `\\?\...`), relative paths, `..` traversal components, control characters, and
+/// non-image extensions.
+pub fn validateImagePath(path_utf8: []const u8) ImageValidationError!void {
+    if (path_utf8.len == 0) return error.EmptyImagePath;
+    if (path_utf8.len > MAX_IMAGE_PATH_BYTES) return error.ImagePathTooLarge;
+    if (std.mem.indexOfScalar(u8, path_utf8, 0) != null) return error.NullByte;
+    if (!std.unicode.utf8ValidateSlice(path_utf8)) return error.InvalidUtf8;
+
+    for (path_utf8) |c| {
+        if (c < 0x20 or c == 0x7F) return error.ControlCharForbidden;
+    }
+
+    // Must be a local Windows drive-letter absolute path: `X:\...` or `X:/...`.
+    // This rejects URIs (`http://`, `https://`, `file:///`, `ms-appx://`),
+    // UNC paths (`\\server\share`, `//server/share`, `\\?\UNC\...`), and relative paths.
+    if (path_utf8.len < 4) return error.ImagePathNotLocal;
+    if (!std.ascii.isAlphabetic(path_utf8[0]) or path_utf8[1] != ':') {
+        return error.ImagePathNotLocal;
+    }
+    if (path_utf8[2] != '\\' and path_utf8[2] != '/') {
+        return error.ImagePathNotLocal;
+    }
+    // Reject additional colons after the drive letter (blocks ADS `file.png:stream`
+    // and embedded URI schemes).
+    if (std.mem.indexOfScalarPos(u8, path_utf8, 2, ':') != null) {
+        return error.ImagePathNotLocal;
+    }
+
+    // Reject `..` path traversal components and grab the final path segment.
+    var seg_start: usize = 3;
+    var last_seg: []const u8 = "";
+    var i: usize = 3;
+    while (i <= path_utf8.len) : (i += 1) {
+        const at_sep = (i == path_utf8.len) or path_utf8[i] == '\\' or path_utf8[i] == '/';
+        if (!at_sep) continue;
+        const seg = path_utf8[seg_start..i];
+        if (std.mem.eql(u8, seg, "..")) return error.ImageTraversalForbidden;
+        if (seg.len > 0) last_seg = seg;
+        seg_start = i + 1;
+    }
+    if (last_seg.len == 0 or path_utf8[path_utf8.len - 1] == '\\' or path_utf8[path_utf8.len - 1] == '/') {
+        return error.UnsupportedImageExtension;
+    }
+
+    const dot_idx = std.mem.lastIndexOfScalar(u8, last_seg, '.') orelse return error.UnsupportedImageExtension;
+    const ext = last_seg[dot_idx..];
+    for (allowed_image_extensions) |allowed| {
+        if (std.ascii.eqlIgnoreCase(ext, allowed)) return;
+    }
+    return error.UnsupportedImageExtension;
+}
+
+/// Verify on disk that the validated local image path exists and is a regular file.
+pub fn checkLocalImageFileExists(path_utf8: []const u8) ImageValidationError!void {
+    try validateImagePath(path_utf8);
+    const file = std.fs.openFileAbsolute(path_utf8, .{}) catch |err| switch (err) {
+        error.IsDir => return error.ImageNotAFile,
+        else => return error.ImageNotFound,
+    };
+    defer file.close();
+    const stat = file.stat() catch return error.ImageNotFound;
+    if (stat.kind != .file) return error.ImageNotAFile;
+}
+
+/// Parse `SET_TAB_IMAGE|<tab>|<edge>|<size>|<path_b64|clear>[|<caption_b64>]`.
+pub fn parseImageRequest(allocator: Allocator, req: []const u8) ParseImageError!ParsedImageRequest {
+    var it = std.mem.splitScalar(u8, req, '|');
+    const cmd = it.next() orelse return error.InvalidImageUsage;
+    if (!std.mem.eql(u8, cmd, "SET_TAB_IMAGE")) return error.InvalidImageUsage;
+
+    const tab_sel = std.mem.trim(u8, it.next() orelse return error.InvalidImageUsage, " \t\r\n");
+    if (tab_sel.len == 0) return error.InvalidImageUsage;
+
+    const edge_raw = it.next() orelse return error.InvalidImageUsage;
+    const size_raw = it.next() orelse return error.InvalidImageUsage;
+    const path_raw = std.mem.trim(u8, it.next() orelse return error.InvalidImageUsage, " \t\r\n");
+    const caption_raw_opt = it.next();
+    if (it.next() != null) return error.InvalidImageUsage;
+
+    const edge = Edge.parse(edge_raw) orelse return error.InvalidEdge;
+    const size = SizeSpec.parse(size_raw) orelse return error.InvalidSize;
+
+    if (std.ascii.eqlIgnoreCase(path_raw, "clear") or
+        (size == .px and size.px == 0))
+    {
+        return .{
+            .tab_selector = tab_sel,
+            .edge = edge,
+            .size = .{ .px = 0 },
+            .image = null,
+        };
+    }
+
+    if (path_raw.len == 0) return error.EmptyImagePath;
+    if (path_raw.len > MAX_IMAGE_PATH_B64_BYTES) return error.ImagePathTooLarge;
+
+    const decoder = std.base64.standard.Decoder;
+    const decoded_path_len = decoder.calcSizeForSlice(path_raw) catch return error.InvalidBase64;
+    if (decoded_path_len == 0) return error.EmptyImagePath;
+    if (decoded_path_len > MAX_IMAGE_PATH_BYTES) return error.ImagePathTooLarge;
+
+    const decoded_path = try allocator.alloc(u8, decoded_path_len);
+    errdefer allocator.free(decoded_path);
+    decoder.decode(decoded_path, path_raw) catch return error.InvalidBase64;
+
+    try validateImagePath(decoded_path);
+
+    var caption_opt: ?[]u8 = null;
+    errdefer if (caption_opt) |c| allocator.free(c);
+    if (caption_raw_opt) |cap_raw_untrimmed| {
+        const cap_raw = std.mem.trim(u8, cap_raw_untrimmed, " \t\r\n");
+        if (cap_raw.len > 0) {
+            if (cap_raw.len > MAX_IMAGE_CAPTION_B64_BYTES) return error.CaptionTooLarge;
+            const cap_len = decoder.calcSizeForSlice(cap_raw) catch return error.InvalidBase64;
+            if (cap_len > MAX_IMAGE_CAPTION_BYTES) return error.CaptionTooLarge;
+            if (cap_len > 0) {
+                const cap_buf = try allocator.alloc(u8, cap_len);
+                errdefer allocator.free(cap_buf);
+                decoder.decode(cap_buf, cap_raw) catch return error.InvalidBase64;
+                if (std.mem.indexOfScalar(u8, cap_buf, 0) != null) return error.NullByte;
+                if (!std.unicode.utf8ValidateSlice(cap_buf)) return error.InvalidUtf8;
+                for (cap_buf) |c| {
+                    if (c < 0x20 and c != '\t') return error.ControlCharForbidden;
+                }
+                caption_opt = cap_buf;
+            }
+        }
+    }
+
+    return .{
+        .tab_selector = tab_sel,
+        .edge = edge,
+        .size = size,
+        .image = .{
+            .path_utf8 = decoded_path,
+            .caption_utf8 = caption_opt,
+        },
+    };
+}
+
+/// Convert a validated local Windows path (`C:\dir\日本語 file.png`) into a
+/// percent-encoded `file:///C:/dir/%E6%97%A5...%20file.png` URI for `Windows.Foundation.Uri`.
+pub fn localPathToFileUri(allocator: Allocator, path_utf8: []const u8) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8){};
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "file:///");
+    // Preserve drive letter and colon (`C:`).
+    if (path_utf8.len >= 2 and std.ascii.isAlphabetic(path_utf8[0]) and path_utf8[1] == ':') {
+        try out.append(allocator, path_utf8[0]);
+        try out.append(allocator, ':');
+    }
+    const rest = if (path_utf8.len >= 2 and path_utf8[1] == ':') path_utf8[2..] else path_utf8;
+    const hex = "0123456789ABCDEF";
+    for (rest) |b| {
+        if (b == '\\' or b == '/') {
+            try out.append(allocator, '/');
+        } else if (std.ascii.isAlphanumeric(b) or b == '-' or b == '.' or b == '_' or b == '~') {
+            try out.append(allocator, b);
+        } else {
+            try out.append(allocator, '%');
+            try out.append(allocator, hex[(b >> 4) & 0x0F]);
+            try out.append(allocator, hex[b & 0x0F]);
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn appendXmlEscaped(allocator: Allocator, out: *std.ArrayListUnmanaged(u8), text: []const u8) !void {
+    for (text) |c| {
+        switch (c) {
+            '&' => try out.appendSlice(allocator, "&amp;"),
+            '<' => try out.appendSlice(allocator, "&lt;"),
+            '>' => try out.appendSlice(allocator, "&gt;"),
+            '"' => try out.appendSlice(allocator, "&quot;"),
+            '\'' => try out.appendSlice(allocator, "&apos;"),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+/// Build the trusted internal dark-frame XAML host containing an `<Image x:Name="SlotPreviewImage" Stretch="Uniform"/>`
+/// and optional XML-escaped caption header. Never embeds untrusted URIs or attributes in XAML;
+/// the image source is attached separately via `BitmapImage` + `IImage.SetSource`.
+pub fn buildImageFrameXaml(allocator: Allocator, edge: Edge, caption_utf8: ?[]const u8) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8){};
+    errdefer out.deinit(allocator);
+
+    const border_thickness = switch (edge) {
+        .right => "1,0,0,0",
+        .bottom => "0,1,0,0",
+    };
+
+    try out.appendSlice(
+        allocator,
+        "<Border xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" " ++
+            "xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" " ++
+            "Background=\"#11141C\" BorderBrush=\"#2A3142\" BorderThickness=\"",
+    );
+    try out.appendSlice(allocator, border_thickness);
+    try out.appendSlice(allocator, "\" Padding=\"10\">");
+
+    const has_caption = if (caption_utf8) |c| std.mem.trim(u8, c, " \t").len > 0 else false;
+    if (has_caption) {
+        try out.appendSlice(
+            allocator,
+            "<Grid RowSpacing=\"8\">" ++
+                "<Grid.RowDefinitions><RowDefinition Height=\"Auto\"/><RowDefinition Height=\"*\"/></Grid.RowDefinitions>" ++
+                "<Border Grid.Row=\"0\" Background=\"#181D2B\" BorderBrush=\"#2A3347\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"10,6\">" ++
+                "<TextBlock FontSize=\"12\" FontWeight=\"SemiBold\" Foreground=\"#E2E8F0\" TextTrimming=\"CharacterEllipsis\" Text=\"",
+        );
+        try appendXmlEscaped(allocator, &out, std.mem.trim(u8, caption_utf8.?, " \t"));
+        try out.appendSlice(
+            allocator,
+            "\"/></Border>" ++
+                "<Border Grid.Row=\"1\" Background=\"#0B0D13\" BorderBrush=\"#1F2636\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"6\">" ++
+                "<Image x:Name=\"SlotPreviewImage\" Stretch=\"Uniform\" HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" ++
+                "</Border></Grid>",
+        );
+    } else {
+        try out.appendSlice(
+            allocator,
+            "<Border Background=\"#0B0D13\" BorderBrush=\"#1F2636\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"6\">" ++
+                "<Image x:Name=\"SlotPreviewImage\" Stretch=\"Uniform\" HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" ++
+                "</Border>",
+        );
+    }
+
+    try out.appendSlice(allocator, "</Border>");
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn errorWireMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.InvalidUsage => "ERR|usage: SET_TAB_SLOT|<tab>|<edge>|<size>|<b64_xaml|clear>\n",
+        error.InvalidImageUsage => "ERR|usage: SET_TAB_IMAGE|<tab>|<edge>|<size>|<path_b64|clear>[|<caption_b64>]\n",
+        error.InvalidEdge => "ERR|invalid_edge\n",
+        error.InvalidSize => "ERR|invalid_size\n",
+        error.PayloadTooLarge, error.TooLarge => "ERR|xaml_too_large\n",
+        error.InvalidBase64 => "ERR|invalid_base64\n",
+        error.EmptyXaml => "ERR|empty_xaml\n",
+        error.InvalidUtf8 => "ERR|invalid_utf8\n",
+        error.NullByte => "ERR|null_byte\n",
+        error.ControlCharForbidden => "ERR|control_char_forbidden\n",
+        error.MalformedMarkup => "ERR|malformed_xaml\n",
+        error.DoctypeForbidden => "ERR|doctype_forbidden\n",
+        error.XClassForbidden => "ERR|x_class_forbidden\n",
+        error.EventAttributeForbidden => "ERR|event_attr_forbidden\n",
+        error.UriSchemeForbidden => "ERR|uri_scheme_forbidden\n",
+        error.ForbiddenElement => "ERR|forbidden_element\n",
+        error.EmptyImagePath => "ERR|empty_image_path\n",
+        error.ImagePathTooLarge => "ERR|image_path_too_large\n",
+        error.ImagePathNotLocal => "ERR|image_path_not_local\n",
+        error.ImageTraversalForbidden => "ERR|image_traversal_forbidden\n",
+        error.UnsupportedImageExtension => "ERR|unsupported_image_ext\n",
+        error.ImageNotFound => "ERR|image_not_found\n",
+        error.ImageNotAFile => "ERR|image_not_a_file\n",
+        error.CaptionTooLarge => "ERR|caption_too_large\n",
+        error.InvalidLabelUsage => "ERR|usage: SET_TAB_LABEL|<tab>|<label_b64|clear>\n",
+        error.EmptyLabel => "ERR|empty_label\n",
+        error.LabelTooLarge => "ERR|label_too_large\n",
+        error.QueueFull => "ERR|BUSY|slot_queue_full\n",
+        else => "ERR|oom\n",
+    };
+}
+
+pub const ParseLabelError = error{
+    InvalidLabelUsage,
+    EmptyLabel,
+    LabelTooLarge,
+    InvalidBase64,
+    InvalidUtf8,
+    NullByte,
+    ControlCharForbidden,
+    OutOfMemory,
+};
+
+pub const ParsedLabelRequest = struct {
+    tab_selector: []const u8,
+    /// `null` when clearing the pinned label (`clear`).
+    label_utf8: ?[]u8,
+
+    pub fn deinit(self: *ParsedLabelRequest, allocator: Allocator) void {
+        if (self.label_utf8) |l| {
+            allocator.free(l);
+            self.label_utf8 = null;
+        }
+    }
+};
+
+/// Parse `SET_TAB_LABEL|<tab>|<label_b64|clear>`.
+pub fn parseLabelRequest(allocator: Allocator, req: []const u8) ParseLabelError!ParsedLabelRequest {
+    var it = std.mem.splitScalar(u8, req, '|');
+    const cmd = it.next() orelse return error.InvalidLabelUsage;
+    if (!std.mem.eql(u8, cmd, "SET_TAB_LABEL")) return error.InvalidLabelUsage;
+
+    const tab_sel = std.mem.trim(u8, it.next() orelse return error.InvalidLabelUsage, " \t\r\n");
+    if (tab_sel.len == 0) return error.InvalidLabelUsage;
+
+    const label_raw = std.mem.trim(u8, it.next() orelse return error.InvalidLabelUsage, " \t\r\n");
+    if (it.next() != null) return error.InvalidLabelUsage;
+
+    if (std.ascii.eqlIgnoreCase(label_raw, "clear")) {
+        return .{ .tab_selector = tab_sel, .label_utf8 = null };
+    }
+    if (label_raw.len == 0) return error.EmptyLabel;
+    if (label_raw.len > MAX_TAB_LABEL_B64_BYTES) return error.LabelTooLarge;
+
+    const decoder = std.base64.standard.Decoder;
+    const decoded_len = decoder.calcSizeForSlice(label_raw) catch return error.InvalidBase64;
+    if (decoded_len == 0) return error.EmptyLabel;
+    if (decoded_len > MAX_TAB_LABEL_BYTES) return error.LabelTooLarge;
+
+    const decoded = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(decoded);
+    decoder.decode(decoded, label_raw) catch return error.InvalidBase64;
+
+    if (std.mem.indexOfScalar(u8, decoded, 0) != null) return error.NullByte;
+    if (!std.unicode.utf8ValidateSlice(decoded)) return error.InvalidUtf8;
+    for (decoded) |c| {
+        if (c < 0x20 or c == 0x7F) return error.ControlCharForbidden;
+    }
+
+    const trimmed = std.mem.trim(u8, decoded, " \t");
+    if (trimmed.len == 0) return error.EmptyLabel;
+
+    return .{ .tab_selector = tab_sel, .label_utf8 = decoded };
+}
+
+pub const PendingLabelUpdate = struct {
+    tab_id: u64,
+    label_utf8: ?[]u8,
+};
+
+/// Coalescing queue for `SET_TAB_LABEL` keyed by `tab_id`.
+pub const PendingLabelQueue = struct {
+    lock: std.Thread.Mutex = .{},
+    items: std.ArrayListUnmanaged(PendingLabelUpdate) = .{},
+
+    /// Takes ownership of `label_utf8` on success. On error, caller retains ownership.
+    pub fn upsert(
+        self: *PendingLabelQueue,
+        allocator: Allocator,
+        tab_id: u64,
+        label_utf8: ?[]u8,
+    ) error{ QueueFull, OutOfMemory }!void {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        for (self.items.items) |*entry| {
+            if (entry.tab_id == tab_id) {
+                if (entry.label_utf8) |old| allocator.free(old);
+                entry.label_utf8 = label_utf8;
+                return;
+            }
+        }
+
+        if (self.items.items.len >= MAX_PENDING_SLOTS) {
+            return error.QueueFull;
+        }
+
+        try self.items.append(allocator, .{
+            .tab_id = tab_id,
+            .label_utf8 = label_utf8,
+        });
+    }
+
+    pub fn drainTake(self: *PendingLabelQueue) std.ArrayListUnmanaged(PendingLabelUpdate) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const taken = self.items;
+        self.items = .{};
+        return taken;
+    }
+
+    pub fn clear(self: *PendingLabelQueue, allocator: Allocator) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        for (self.items.items) |entry| {
+            if (entry.label_utf8) |l| allocator.free(l);
+        }
+        self.items.deinit(allocator);
+        self.items = .{};
+    }
+
+    pub fn len(self: *PendingLabelQueue) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.items.items.len;
+    }
+};
+
+/// Coalescing queue keyed by `(tab_id, edge)`.
+/// Rapid updates to the same tab+edge overwrite the pending payload and free
+/// the superseded buffer immediately so the UI thread never falls behind.
+pub const PendingUpdate = struct {
+    tab_id: u64,
+    edge: Edge,
+    size: SizeSpec,
+    payload: Payload,
+};
+
+pub const PendingQueue = struct {
+    lock: std.Thread.Mutex = .{},
+    items: std.ArrayListUnmanaged(PendingUpdate) = .{},
+
+    /// Takes ownership of `payload` on success. On error, caller retains ownership.
+    pub fn upsert(
+        self: *PendingQueue,
+        allocator: Allocator,
+        tab_id: u64,
+        edge: Edge,
+        size: SizeSpec,
+        payload: Payload,
+    ) error{ QueueFull, OutOfMemory }!void {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        for (self.items.items) |*entry| {
+            if (entry.tab_id == tab_id and entry.edge == edge) {
+                entry.payload.deinit(allocator);
+                entry.size = size;
+                entry.payload = payload;
+                return;
+            }
+        }
+
+        if (self.items.items.len >= MAX_PENDING_SLOTS) {
+            return error.QueueFull;
+        }
+
+        try self.items.append(allocator, .{
+            .tab_id = tab_id,
+            .edge = edge,
+            .size = size,
+            .payload = payload,
+        });
+    }
+
+    /// Atomically take all queued items for UI-thread draining.
+    /// Caller owns the returned list and every `Payload` inside it.
+    pub fn drainTake(self: *PendingQueue) std.ArrayListUnmanaged(PendingUpdate) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const taken = self.items;
+        self.items = .{};
+        return taken;
+    }
+
+    pub fn clear(self: *PendingQueue, allocator: Allocator) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        for (self.items.items) |*entry| {
+            entry.payload.deinit(allocator);
+        }
+        self.items.deinit(allocator);
+        self.items = .{};
+    }
+
+    pub fn len(self: *PendingQueue) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.items.items.len;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// WinUI 3 XAML Islands slot container (UI STA thread only)
+// ---------------------------------------------------------------------------
+
+pub const SurfaceSlots = struct {
+    /// Outer 2x2 Grid wrapping `surface_grid` at (0, 0), `right_slot` at (0, 1),
+    /// and `bottom_slot` at (1, 0) spanning 2 columns.
+    outer_grid: ?*winrt.IInspectable = null,
+    right_slot: ?*winrt.IInspectable = null,
+    bottom_slot: ?*winrt.IInspectable = null,
+    right_col_def: ?*com.IColumnDefinition = null,
+    bottom_row_def: ?*com.IRowDefinition = null,
+    right_size: ?SizeSpec = null,
+    bottom_size: ?SizeSpec = null,
+    right_max_ratio: f64 = MAX_RATIO,
+    bottom_max_ratio: f64 = MAX_RATIO,
+    detached: bool = false,
+
+    pub fn init(surface_grid: *winrt.IInspectable) !SurfaceSlots {
+        var self = SurfaceSlots{};
+        errdefer self.deinit();
+
+        const grid_class = try winrt.hstring("Microsoft.UI.Xaml.Controls.Grid");
+        defer winrt.deleteHString(grid_class);
+
+        const outer_insp = try winrt.activateInstance(grid_class);
+        self.outer_grid = outer_insp;
+
+        const outer_grid = try outer_insp.queryInterface(com.IGrid);
+        defer outer_grid.release();
+
+        // RowDefinitions: Row 0 = 1* (terminal + right slot), Row 1 = 0px (bottom slot).
+        {
+            const row_defs_raw = try outer_grid.RowDefinitions();
+            const row_defs: *com.IVector = @ptrCast(@alignCast(row_defs_raw));
+            defer row_defs.release();
+
+            const row_class = try winrt.hstring("Microsoft.UI.Xaml.Controls.RowDefinition");
+            defer winrt.deleteHString(row_class);
+
+            const row0_insp = try winrt.activateInstance(row_class);
+            defer _ = row0_insp.release();
+            const row0 = try row0_insp.queryInterface(com.IRowDefinition);
+            defer row0.release();
+            try row0.SetHeight(.{ .Value = 1.0, .GridUnitType = com.GridUnitType.Star });
+            try row_defs.append(@ptrCast(row0_insp));
+
+            const row1_insp = try winrt.activateInstance(row_class);
+            defer _ = row1_insp.release();
+            const row1 = try row1_insp.queryInterface(com.IRowDefinition);
+            errdefer row1.release();
+            try row1.SetHeight(.{ .Value = 0.0, .GridUnitType = com.GridUnitType.Pixel });
+            try row1.SetMaxHeight(0.0);
+            try row_defs.append(@ptrCast(row1_insp));
+            self.bottom_row_def = row1;
+        }
+
+        // ColumnDefinitions: Col 0 = 1* (surface_grid), Col 1 = 0px (right slot).
+        {
+            const col_defs_raw = try outer_grid.ColumnDefinitions();
+            const col_defs: *com.IVector = @ptrCast(@alignCast(col_defs_raw));
+            defer col_defs.release();
+
+            const col_class = try winrt.hstring("Microsoft.UI.Xaml.Controls.ColumnDefinition");
+            defer winrt.deleteHString(col_class);
+
+            const col0_insp = try winrt.activateInstance(col_class);
+            defer _ = col0_insp.release();
+            const col0 = try col0_insp.queryInterface(com.IColumnDefinition);
+            defer col0.release();
+            try col0.SetWidth(.{ .Value = 1.0, .GridUnitType = com.GridUnitType.Star });
+            try col_defs.append(@ptrCast(col0_insp));
+
+            const col1_insp = try winrt.activateInstance(col_class);
+            defer _ = col1_insp.release();
+            const col1 = try col1_insp.queryInterface(com.IColumnDefinition);
+            errdefer col1.release();
+            try col1.SetWidth(.{ .Value = 0.0, .GridUnitType = com.GridUnitType.Pixel });
+            try col1.SetMaxWidth(0.0);
+            try col_defs.append(@ptrCast(col1_insp));
+            self.right_col_def = col1;
+        }
+
+        const right_insp = try winrt.activateInstance(grid_class);
+        self.right_slot = right_insp;
+        configureSlotContainer(right_insp, .right);
+
+        const bottom_insp = try winrt.activateInstance(grid_class);
+        self.bottom_slot = bottom_insp;
+        configureSlotContainer(bottom_insp, .bottom);
+
+        const grid_statics = try winrt.getActivationFactory(com.IGridStatics, grid_class);
+        defer grid_statics.release();
+
+        try setGridPlacement(grid_statics, surface_grid, 0, 0, 1);
+        try setGridPlacement(grid_statics, right_insp, 0, 1, 1);
+        try setGridPlacement(grid_statics, bottom_insp, 1, 0, 2);
+
+        const outer_panel = try outer_insp.queryInterface(com.IPanel);
+        defer outer_panel.release();
+        const children_raw = try outer_panel.Children();
+        const children: *com.IVector = @ptrCast(@alignCast(children_raw));
+        defer children.release();
+
+        try children.append(@ptrCast(surface_grid));
+        try children.append(@ptrCast(right_insp));
+        try children.append(@ptrCast(bottom_insp));
+
+        return self;
+    }
+
+    /// Apply a validated XAML or local image payload (or clear) on the UI STA thread.
+    pub fn applyUpdate(
+        self: *SurfaceSlots,
+        alloc: Allocator,
+        xaml_reader: *com.IXamlReaderStatics,
+        edge: Edge,
+        size: SizeSpec,
+        payload: Payload,
+        avail_w_dip: f64,
+        avail_h_dip: f64,
+    ) !void {
+        if (self.detached) return;
+        const slot_insp = switch (edge) {
+            .right => self.right_slot orelse return,
+            .bottom => self.bottom_slot orelse return,
+        };
+
+        switch (payload) {
+            .clear => {
+                self.clearSlot(edge);
+                return;
+            },
+            .xaml => |xaml_utf8| {
+                // Load XAML first: if XamlReader.Load rejects the markup, leave any
+                // existing slot visual intact rather than blanking the slot.
+                const hstr = try winrt.hstringRuntime(alloc, xaml_utf8);
+                defer winrt.deleteHString(hstr);
+
+                const loaded_gen = try xaml_reader.load(hstr);
+                const loaded: *winrt.IInspectable = @ptrCast(@alignCast(loaded_gen));
+                defer _ = loaded.release();
+
+                try self.attachVisual(slot_insp, loaded, edge, size, MAX_RATIO, avail_w_dip, avail_h_dip);
+            },
+            .image => |img| {
+                const loaded = try buildImageVisual(alloc, xaml_reader, edge, img);
+                defer _ = loaded.release();
+
+                try self.attachVisual(slot_insp, loaded, edge, size, MAX_IMAGE_RATIO, avail_w_dip, avail_h_dip);
+            },
+        }
+    }
+
+    fn attachVisual(
+        self: *SurfaceSlots,
+        slot_insp: *winrt.IInspectable,
+        loaded: *winrt.IInspectable,
+        edge: Edge,
+        size: SizeSpec,
+        max_ratio: f64,
+        avail_w_dip: f64,
+        avail_h_dip: f64,
+    ) !void {
+        enforceReadOnly(loaded);
+
+        // Replace children atomically on the UI thread so previous visual tree
+        // refcount drops to 0 immediately.
+        const panel = try slot_insp.queryInterface(com.IPanel);
+        defer panel.release();
+        const children_raw = try panel.Children();
+        const children: *com.IVector = @ptrCast(@alignCast(children_raw));
+        defer children.release();
+
+        try children.clear();
+        try children.append(@ptrCast(loaded));
+
+        switch (edge) {
+            .right => {
+                const track = computeTrackWithRatio(size, avail_w_dip, FALLBACK_WIDTH_DIP, max_ratio);
+                if (self.right_col_def) |col| {
+                    col.SetMaxWidth(track.max_dip) catch {};
+                    col.SetWidth(.{ .Value = track.value, .GridUnitType = track.grid_unit_type }) catch {};
+                }
+                if (slot_insp.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.SetMaxWidth(track.max_dip) catch {};
+                } else |_| {}
+                self.right_size = size;
+                self.right_max_ratio = max_ratio;
+            },
+            .bottom => {
+                const track = computeTrackWithRatio(size, avail_h_dip, FALLBACK_HEIGHT_DIP, max_ratio);
+                if (self.bottom_row_def) |row| {
+                    row.SetMaxHeight(track.max_dip) catch {};
+                    row.SetHeight(.{ .Value = track.value, .GridUnitType = track.grid_unit_type }) catch {};
+                }
+                if (slot_insp.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.SetMaxHeight(track.max_dip) catch {};
+                } else |_| {}
+                self.bottom_size = size;
+                self.bottom_max_ratio = max_ratio;
+            },
+        }
+
+        if (slot_insp.queryInterface(com.IUIElement)) |ui| {
+            defer ui.release();
+            ui.SetVisibility(gen.Visibility.Visible) catch {};
+        } else |_| {}
+    }
+
+    pub fn clearSlot(self: *SurfaceSlots, edge: Edge) void {
+        const slot_insp = switch (edge) {
+            .right => self.right_slot,
+            .bottom => self.bottom_slot,
+        } orelse return;
+
+        clearPanelChildren(slot_insp);
+
+        if (slot_insp.queryInterface(com.IUIElement)) |ui| {
+            defer ui.release();
+            ui.SetVisibility(gen.Visibility.Collapsed) catch {};
+        } else |_| {}
+
+        switch (edge) {
+            .right => {
+                if (self.right_col_def) |col| {
+                    col.SetWidth(.{ .Value = 0.0, .GridUnitType = com.GridUnitType.Pixel }) catch {};
+                    col.SetMaxWidth(0.0) catch {};
+                }
+                if (slot_insp.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.SetMaxWidth(0.0) catch {};
+                } else |_| {}
+                self.right_size = null;
+                self.right_max_ratio = MAX_RATIO;
+            },
+            .bottom => {
+                if (self.bottom_row_def) |row| {
+                    row.SetHeight(.{ .Value = 0.0, .GridUnitType = com.GridUnitType.Pixel }) catch {};
+                    row.SetMaxHeight(0.0) catch {};
+                }
+                if (slot_insp.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.SetMaxHeight(0.0) catch {};
+                } else |_| {}
+                self.bottom_size = null;
+                self.bottom_max_ratio = MAX_RATIO;
+            },
+        }
+    }
+
+    /// Re-apply the active ratio cap (40% XAML / 55% image) when the host window is resized.
+    pub fn updateMaxBounds(self: *SurfaceSlots, avail_w_dip: f64, avail_h_dip: f64) void {
+        if (self.detached) return;
+        if (self.right_size) |sz| {
+            const track = computeTrackWithRatio(sz, avail_w_dip, FALLBACK_WIDTH_DIP, self.right_max_ratio);
+            if (self.right_col_def) |col| {
+                col.SetMaxWidth(track.max_dip) catch {};
+                col.SetWidth(.{ .Value = track.value, .GridUnitType = track.grid_unit_type }) catch {};
+            }
+            if (self.right_slot) |s| {
+                if (s.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.SetMaxWidth(track.max_dip) catch {};
+                } else |_| {}
+            }
+        }
+        if (self.bottom_size) |sz| {
+            const track = computeTrackWithRatio(sz, avail_h_dip, FALLBACK_HEIGHT_DIP, self.bottom_max_ratio);
+            if (self.bottom_row_def) |row| {
+                row.SetMaxHeight(track.max_dip) catch {};
+                row.SetHeight(.{ .Value = track.value, .GridUnitType = track.grid_unit_type }) catch {};
+            }
+            if (self.bottom_slot) |s| {
+                if (s.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.SetMaxHeight(track.max_dip) catch {};
+                } else |_| {}
+            }
+        }
+    }
+
+    /// Detach all slot children and unlink outer_grid children on the UI STA thread
+    /// before off-thread `Surface.deinit()` runs (prevents `RPC_E_WRONG_THREAD`).
+    /// Idempotent.
+    pub fn detachOnUiThread(self: *SurfaceSlots) void {
+        if (self.detached) return;
+        self.detached = true;
+        self.clearSlot(.right);
+        self.clearSlot(.bottom);
+        if (self.outer_grid) |og| {
+            clearPanelChildren(og);
+        }
+    }
+
+    /// Release all COM references. Safe to call after `detachOnUiThread()`.
+    pub fn deinit(self: *SurfaceSlots) void {
+        if (self.right_slot) |s| {
+            _ = s.release();
+            self.right_slot = null;
+        }
+        if (self.bottom_slot) |s| {
+            _ = s.release();
+            self.bottom_slot = null;
+        }
+        if (self.right_col_def) |c| {
+            c.release();
+            self.right_col_def = null;
+        }
+        if (self.bottom_row_def) |r| {
+            r.release();
+            self.bottom_row_def = null;
+        }
+        if (self.outer_grid) |og| {
+            _ = og.release();
+            self.outer_grid = null;
+        }
+        self.right_size = null;
+        self.bottom_size = null;
+    }
+};
+
+fn buildImageVisual(
+    alloc: Allocator,
+    xaml_reader: *com.IXamlReaderStatics,
+    edge: Edge,
+    img: ImagePayload,
+) !*winrt.IInspectable {
+    // Build trusted frame XAML (no untrusted URI in XAML markup) and load it.
+    const frame_xaml = try buildImageFrameXaml(alloc, edge, img.caption_utf8);
+    defer alloc.free(frame_xaml);
+
+    const frame_hstr = try winrt.hstringRuntime(alloc, frame_xaml);
+    defer winrt.deleteHString(frame_hstr);
+
+    const frame_gen = try xaml_reader.load(frame_hstr);
+    const frame_insp: *winrt.IInspectable = @ptrCast(@alignCast(frame_gen));
+    errdefer _ = frame_insp.release();
+
+    const frame_fe = try frame_insp.queryInterface(com.IFrameworkElement);
+    defer frame_fe.release();
+
+    const img_name_hstr = try winrt.hstring("SlotPreviewImage");
+    defer winrt.deleteHString(img_name_hstr);
+    const img_insp_gen = try frame_fe.FindName(img_name_hstr);
+    const img_insp: *winrt.IInspectable = @ptrCast(@alignCast(img_insp_gen));
+    defer _ = img_insp.release();
+
+    const image_ctrl = try img_insp.queryInterface(com.IImage);
+    defer image_ctrl.release();
+    image_ctrl.SetStretch(com.Stretch.Uniform) catch {};
+
+    // Create Windows.Foundation.Uri from percent-encoded local file:/// URI.
+    const file_uri = try localPathToFileUri(alloc, img.path_utf8);
+    defer alloc.free(file_uri);
+
+    const uri_class = try winrt.hstring("Windows.Foundation.Uri");
+    defer winrt.deleteHString(uri_class);
+    const uri_factory = try winrt.getActivationFactory(com.IUriRuntimeClassFactory, uri_class);
+    defer uri_factory.release();
+
+    const uri_hstr = try winrt.hstringRuntime(alloc, file_uri);
+    defer winrt.deleteHString(uri_hstr);
+    const uri = try uri_factory.CreateUri(uri_hstr);
+    defer uri.release();
+
+    // Activate BitmapImage, disable WinUI image cache so overwritten files reload,
+    // bind UriSource, and QI to IImageSource before calling Image.SetSource.
+    const bmp_class = try winrt.hstring("Microsoft.UI.Xaml.Media.Imaging.BitmapImage");
+    defer winrt.deleteHString(bmp_class);
+    const bmp_insp = try winrt.activateInstance(bmp_class);
+    defer _ = bmp_insp.release();
+
+    const bmp = try bmp_insp.queryInterface(com.IBitmapImage);
+    defer bmp.release();
+    bmp.SetCreateOptions(com.BitmapCreateOptions.IgnoreImageCache) catch {};
+    try bmp.SetUriSource(@ptrCast(uri));
+
+    const img_source = try bmp_insp.queryInterface(com.IImageSource);
+    defer img_source.release();
+    try image_ctrl.SetSource(@ptrCast(img_source));
+
+    return frame_insp;
+}
+
+fn clearPanelChildren(insp: *winrt.IInspectable) void {
+    const panel = insp.queryInterface(com.IPanel) catch return;
+    defer panel.release();
+    const children_raw = panel.Children() catch return;
+    const children: *com.IVector = @ptrCast(@alignCast(children_raw));
+    defer children.release();
+    children.clear() catch |err| {
+        log.warn("clearPanelChildren failed: {}", .{err});
+    };
+}
+
+fn configureSlotContainer(slot_insp: *winrt.IInspectable, edge: Edge) void {
+    enforceReadOnly(slot_insp);
+    if (slot_insp.queryInterface(com.IUIElement)) |ui| {
+        defer ui.release();
+        ui.SetVisibility(gen.Visibility.Collapsed) catch {};
+    } else |_| {}
+    if (slot_insp.queryInterface(com.IFrameworkElement)) |fe| {
+        defer fe.release();
+        fe.SetHorizontalAlignment(com.HorizontalAlignment.Stretch) catch {};
+        fe.SetVerticalAlignment(com.VerticalAlignment.Stretch) catch {};
+        // Only cap the collapsible axis so the cross axis stays unconstrained
+        // (+Infinity) and stretches to fill the Grid cell when shown.
+        switch (edge) {
+            .right => fe.SetMaxWidth(0.0) catch {},
+            .bottom => fe.SetMaxHeight(0.0) catch {},
+        }
+    } else |_| {}
+}
+
+fn enforceReadOnly(insp: *winrt.IInspectable) void {
+    if (insp.queryInterface(com.IUIElement)) |ui| {
+        defer ui.release();
+        ui.SetIsTabStop(false) catch {};
+        ui.SetIsHitTestVisible(false) catch {};
+    } else |_| {}
+    if (insp.queryInterface(com.IFrameworkElement)) |fe| {
+        defer fe.release();
+        fe.SetAllowFocusOnInteraction(false) catch {};
+    } else |_| {}
+}
+
+fn setGridPlacement(
+    grid_statics: *com.IGridStatics,
+    elem: *winrt.IInspectable,
+    row: i32,
+    col: i32,
+    col_span: i32,
+) !void {
+    const fe = try elem.queryInterface(com.IFrameworkElement);
+    defer fe.release();
+    try grid_statics.SetRow(@ptrCast(fe), row);
+    try grid_statics.SetColumn(@ptrCast(fe), col);
+    try grid_statics.SetColumnSpan(@ptrCast(fe), col_span);
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests (pure Zig, no WinRT runtime required)
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "Edge.parse accepts right/bottom case-insensitively and rejects others" {
+    try testing.expectEqual(@as(?Edge, .right), Edge.parse("right"));
+    try testing.expectEqual(@as(?Edge, .right), Edge.parse("RIGHT"));
+    try testing.expectEqual(@as(?Edge, .bottom), Edge.parse("bottom"));
+    try testing.expectEqual(@as(?Edge, .bottom), Edge.parse(" Bottom "));
+    try testing.expectEqual(@as(?Edge, null), Edge.parse("top"));
+    try testing.expectEqual(@as(?Edge, null), Edge.parse("left"));
+    try testing.expectEqual(@as(?Edge, null), Edge.parse(""));
+}
+
+test "SizeSpec.parse parses auto and non-negative DIP integers" {
+    try testing.expectEqual(@as(?SizeSpec, .auto), SizeSpec.parse("auto"));
+    try testing.expectEqual(@as(?SizeSpec, .auto), SizeSpec.parse("AUTO"));
+    try testing.expectEqual(@as(?SizeSpec, .{ .px = 0 }), SizeSpec.parse("0"));
+    try testing.expectEqual(@as(?SizeSpec, .{ .px = 240 }), SizeSpec.parse("240"));
+    try testing.expectEqual(@as(?SizeSpec, null), SizeSpec.parse("-10"));
+    try testing.expectEqual(@as(?SizeSpec, null), SizeSpec.parse("abc"));
+    try testing.expectEqual(@as(?SizeSpec, null), SizeSpec.parse(""));
+}
+
+test "computeTrack enforces 40% cap for both pixel and auto specs" {
+    // 1000 DIP container -> 40% cap = 400 DIP.
+    const within = computeTrack(.{ .px = 240 }, 1000.0, 800.0);
+    try testing.expectEqual(com.GridUnitType.Pixel, within.grid_unit_type);
+    try testing.expectEqual(@as(f64, 240.0), within.value);
+    try testing.expectEqual(@as(f64, 400.0), within.max_dip);
+
+    const capped = computeTrack(.{ .px = 700 }, 1000.0, 800.0);
+    try testing.expectEqual(com.GridUnitType.Pixel, capped.grid_unit_type);
+    try testing.expectEqual(@as(f64, 400.0), capped.value);
+    try testing.expectEqual(@as(f64, 400.0), capped.max_dip);
+
+    const auto_t = computeTrack(.auto, 1000.0, 800.0);
+    try testing.expectEqual(com.GridUnitType.Auto, auto_t.grid_unit_type);
+    try testing.expectEqual(@as(f64, 400.0), auto_t.max_dip);
+
+    const cleared = computeTrack(.{ .px = 0 }, 1000.0, 800.0);
+    try testing.expectEqual(com.GridUnitType.Pixel, cleared.grid_unit_type);
+    try testing.expectEqual(@as(f64, 0.0), cleared.value);
+    try testing.expectEqual(@as(f64, 0.0), cleared.max_dip);
+
+    // Fallback when container_dip is invalid/zero.
+    const fallback = computeTrack(.{ .px = 999 }, 0.0, 800.0);
+    try testing.expectEqual(@as(f64, 320.0), fallback.value);
+    try testing.expectEqual(@as(f64, 320.0), fallback.max_dip);
+}
+
+test "validateXaml accepts standard vector Canvas/Viewbox XAML with Microsoft xmlns" {
+    const valid =
+        \\<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        \\        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        \\        Background="#1E1E2E" CornerRadius="6" Padding="8">
+        \\  <Viewbox Stretch="Uniform">
+        \\    <Canvas Width="240" Height="320">
+        \\      <Line X1="40" Y1="60" X2="190" Y2="140" Stroke="#89B4FA" StrokeThickness="2"/>
+        \\      <Ellipse Canvas.Left="24" Canvas.Top="44" Width="32" Height="32" Fill="#A6E3A1"/>
+        \\      <TextBlock Canvas.Left="20" Canvas.Top="12" Text="Consensus" Foreground="#CDD6F4"/>
+        \\    </Canvas>
+        \\  </Viewbox>
+        \\</Border>
+    ;
+    try validateXaml(valid);
+}
+
+test "validateXaml rejects >32KiB, x:Class, event attrs, external URIs, doctype, WebView2" {
+    try testing.expectError(error.EmptyXaml, validateXaml(""));
+    try testing.expectError(error.NullByte, validateXaml("<Grid>\x00</Grid>"));
+    try testing.expectError(error.MalformedMarkup, validateXaml("not xaml"));
+    try testing.expectError(
+        error.DoctypeForbidden,
+        validateXaml("<!DOCTYPE x><Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"/>"),
+    );
+    try testing.expectError(
+        error.XClassForbidden,
+        validateXaml("<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" x:Class=\"Evil.Page\"/>"),
+    );
+    try testing.expectError(
+        error.EventAttributeForbidden,
+        validateXaml("<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Loaded=\"OnLoaded\"/>"),
+    );
+    try testing.expectError(
+        error.EventAttributeForbidden,
+        validateXaml("<Button xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Click=\"OnClick\"/>"),
+    );
+    try testing.expectError(
+        error.UriSchemeForbidden,
+        validateXaml("<Image xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Source=\"https://evil.example/a.png\"/>"),
+    );
+    try testing.expectError(
+        error.UriSchemeForbidden,
+        validateXaml("<Image xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Source=\"file:///C:/Windows/win.ini\"/>"),
+    );
+    try testing.expectError(
+        error.UriSchemeForbidden,
+        validateXaml("<Image xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Source=\"ht\ttp://evil.example/a.png\"/>"),
+    );
+    try testing.expectError(
+        error.UriSchemeForbidden,
+        validateXaml("<Grid xmlns=\"http://evil.example/ns\"/>"),
+    );
+    try testing.expectError(
+        error.ForbiddenElement,
+        validateXaml("<WebView2 xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"/>"),
+    );
+
+    const oversized = try testing.allocator.alloc(u8, MAX_XAML_BYTES + 1);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, ' ');
+    oversized[0] = '<';
+    oversized[oversized.len - 1] = '>';
+    try testing.expectError(error.TooLarge, validateXaml(oversized));
+}
+
+test "parseRequest handles base64 XAML and clear variants" {
+    const xaml = "<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"/>";
+    const enc_len = std.base64.standard.Encoder.calcSize(xaml.len);
+    const enc = try testing.allocator.alloc(u8, enc_len);
+    defer testing.allocator.free(enc);
+    _ = std.base64.standard.Encoder.encode(enc, xaml);
+
+    const req = try std.fmt.allocPrint(testing.allocator, "SET_TAB_SLOT|id=t_001|right|240|{s}", .{enc});
+    defer testing.allocator.free(req);
+
+    var parsed = try parseRequest(testing.allocator, req);
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqualStrings("id=t_001", parsed.tab_selector);
+    try testing.expectEqual(Edge.right, parsed.edge);
+    try testing.expectEqual(SizeSpec{ .px = 240 }, parsed.size);
+    try testing.expectEqualStrings(xaml, parsed.xaml_utf8.?);
+
+    // Clear command.
+    var cleared = try parseRequest(testing.allocator, "SET_TAB_SLOT|0|bottom|0|clear");
+    defer cleared.deinit(testing.allocator);
+    try testing.expectEqual(Edge.bottom, cleared.edge);
+    try testing.expect(cleared.xaml_utf8 == null);
+
+    // Size=0 also clears even if payload is non-empty.
+    var zero_clear = try parseRequest(testing.allocator, "SET_TAB_SLOT|0|right|0|anything");
+    defer zero_clear.deinit(testing.allocator);
+    try testing.expect(zero_clear.xaml_utf8 == null);
+
+    // Bad edge / extra field.
+    try testing.expectError(error.InvalidEdge, parseRequest(testing.allocator, "SET_TAB_SLOT|0|top|40|clear"));
+    try testing.expectError(error.InvalidUsage, parseRequest(testing.allocator, "SET_TAB_SLOT|0|right|40|clear|extra"));
+}
+
+test "PendingQueue coalesces by (tab_id, edge) without leaking superseded payloads" {
+    var q = PendingQueue{};
+    defer q.clear(testing.allocator);
+
+    try q.upsert(testing.allocator, 1, .right, .{ .px = 200 }, .{ .xaml = try testing.allocator.dupe(u8, "<Grid/>") });
+    try q.upsert(testing.allocator, 1, .right, .{ .px = 260 }, .{ .xaml = try testing.allocator.dupe(u8, "<Border/>") });
+    try q.upsert(testing.allocator, 1, .bottom, .{ .px = 80 }, .{ .image = .{
+        .path_utf8 = try testing.allocator.dupe(u8, "C:\\tmp\\a.png"),
+        .caption_utf8 = try testing.allocator.dupe(u8, "first"),
+    } });
+    // Overwrite bottom image with a newer image; old path & caption must be freed cleanly.
+    try q.upsert(testing.allocator, 1, .bottom, .{ .px = 120 }, .{ .image = .{
+        .path_utf8 = try testing.allocator.dupe(u8, "C:\\tmp\\b.png"),
+        .caption_utf8 = null,
+    } });
+    try q.upsert(testing.allocator, 2, .right, .auto, .clear);
+
+    try testing.expectEqual(@as(usize, 3), q.len());
+
+    var drained = q.drainTake();
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), q.len());
+    try testing.expectEqual(@as(usize, 3), drained.items.len);
+
+    // Entry 0 was coalesced from <Grid/> (200) -> <Border/> (260).
+    try testing.expectEqual(@as(u64, 1), drained.items[0].tab_id);
+    try testing.expectEqual(Edge.right, drained.items[0].edge);
+    try testing.expectEqual(SizeSpec{ .px = 260 }, drained.items[0].size);
+    try testing.expectEqualStrings("<Border/>", drained.items[0].payload.xaml);
+
+    try testing.expectEqual(@as(u64, 1), drained.items[1].tab_id);
+    try testing.expectEqual(Edge.bottom, drained.items[1].edge);
+    try testing.expectEqualStrings("C:\\tmp\\b.png", drained.items[1].payload.image.path_utf8);
+    try testing.expect(drained.items[1].payload.image.caption_utf8 == null);
+
+    try testing.expectEqual(@as(u64, 2), drained.items[2].tab_id);
+    try testing.expectEqual(Edge.right, drained.items[2].edge);
+    try testing.expect(drained.items[2].payload == .clear);
+
+    for (drained.items) |*entry| {
+        entry.payload.deinit(testing.allocator);
+    }
+}
+
+test "computeTrackWithRatio enforces 55% cap for image previews" {
+    const within = computeTrackWithRatio(.{ .px = 500 }, 1000.0, 800.0, MAX_IMAGE_RATIO);
+    try testing.expectEqual(@as(f64, 500.0), within.value);
+    try testing.expectEqual(@as(f64, 550.0), within.max_dip);
+
+    const capped = computeTrackWithRatio(.{ .px = 900 }, 1000.0, 800.0, MAX_IMAGE_RATIO);
+    try testing.expectEqual(@as(f64, 550.0), capped.value);
+    try testing.expectEqual(@as(f64, 550.0), capped.max_dip);
+}
+
+test "validateImagePath accepts local image files and rejects URIs, UNC, traversal, non-images" {
+    try validateImagePath("C:\\work\\demo\\page_1.png");
+    try validateImagePath("D:/work/下江津橋/規制図 1.JPG");
+    try validateImagePath("E:\\img\\photo.jpeg");
+    try validateImagePath("C:\\tmp\\out.bmp");
+    try validateImagePath("C:\\tmp\\out.WebP");
+
+    try testing.expectError(error.EmptyImagePath, validateImagePath(""));
+    try testing.expectError(error.NullByte, validateImagePath("C:\\a\x00.png"));
+    try testing.expectError(error.ControlCharForbidden, validateImagePath("C:\\a\n.png"));
+    try testing.expectError(error.ImagePathNotLocal, validateImagePath("http://example.com/a.png"));
+    try testing.expectError(error.ImagePathNotLocal, validateImagePath("https://example.com/a.png"));
+    try testing.expectError(error.ImagePathNotLocal, validateImagePath("file:///C:/a.png"));
+    try testing.expectError(error.ImagePathNotLocal, validateImagePath("\\\\server\\share\\a.png"));
+    try testing.expectError(error.ImagePathNotLocal, validateImagePath("//server/share/a.png"));
+    try testing.expectError(error.ImagePathNotLocal, validateImagePath("\\\\?\\C:\\a.png"));
+    try testing.expectError(error.ImagePathNotLocal, validateImagePath("relative\\a.png"));
+    try testing.expectError(error.ImagePathNotLocal, validateImagePath("C:\\a.png:ads"));
+    try testing.expectError(error.ImageTraversalForbidden, validateImagePath("C:\\tmp\\..\\secret\\a.png"));
+    try testing.expectError(error.UnsupportedImageExtension, validateImagePath("C:\\tmp\\doc.pdf"));
+    try testing.expectError(error.UnsupportedImageExtension, validateImagePath("C:\\tmp\\vec.svg"));
+    try testing.expectError(error.UnsupportedImageExtension, validateImagePath("C:\\tmp\\run.exe"));
+    try testing.expectError(error.UnsupportedImageExtension, validateImagePath("C:\\tmp\\noext"));
+}
+
+test "parseImageRequest parses base64 path, optional caption, and clear variants" {
+    const path = "C:\\work\\demo\\page_1.png";
+    const cap = "下江津橋 <規制図> & \"p.1\"";
+    var path_b64: [128]u8 = undefined;
+    var cap_b64: [128]u8 = undefined;
+    const p_enc = std.base64.standard.Encoder.encode(&path_b64, path);
+    const c_enc = std.base64.standard.Encoder.encode(&cap_b64, cap);
+
+    const req = try std.fmt.allocPrint(testing.allocator, "SET_TAB_IMAGE|id=t_001|right|560|{s}|{s}", .{ p_enc, c_enc });
+    defer testing.allocator.free(req);
+
+    var parsed = try parseImageRequest(testing.allocator, req);
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqualStrings("id=t_001", parsed.tab_selector);
+    try testing.expectEqual(Edge.right, parsed.edge);
+    try testing.expectEqual(SizeSpec{ .px = 560 }, parsed.size);
+    try testing.expectEqualStrings(path, parsed.image.?.path_utf8);
+    try testing.expectEqualStrings(cap, parsed.image.?.caption_utf8.?);
+
+    // Without caption (5 fields).
+    const req_nocap = try std.fmt.allocPrint(testing.allocator, "SET_TAB_IMAGE|0|bottom|auto|{s}", .{p_enc});
+    defer testing.allocator.free(req_nocap);
+    var parsed_nocap = try parseImageRequest(testing.allocator, req_nocap);
+    defer parsed_nocap.deinit(testing.allocator);
+    try testing.expectEqual(Edge.bottom, parsed_nocap.edge);
+    try testing.expectEqual(SizeSpec.auto, parsed_nocap.size);
+    try testing.expect(parsed_nocap.image.?.caption_utf8 == null);
+
+    // Clear command.
+    var cleared = try parseImageRequest(testing.allocator, "SET_TAB_IMAGE|0|right|0|clear");
+    defer cleared.deinit(testing.allocator);
+    try testing.expect(cleared.image == null);
+
+    // Reject extra field / bad edge.
+    try testing.expectError(error.InvalidEdge, parseImageRequest(testing.allocator, "SET_TAB_IMAGE|0|top|400|clear"));
+    try testing.expectError(error.InvalidImageUsage, parseImageRequest(testing.allocator, "SET_TAB_IMAGE|0|right|400|clear|a|b"));
+}
+
+test "localPathToFileUri percent-encodes spaces, symbols, and UTF-8 bytes" {
+    const uri = try localPathToFileUri(testing.allocator, "C:\\work\\a b#1\\図.png");
+    defer testing.allocator.free(uri);
+    try testing.expectEqualStrings("file:///C:/work/a%20b%231/%E5%9B%B3.png", uri);
+}
+
+test "buildImageFrameXaml escapes XML entities in caption and omits header when null" {
+    const with_cap = try buildImageFrameXaml(testing.allocator, .right, "A <B> & \"C\"");
+    defer testing.allocator.free(with_cap);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "A &lt;B&gt; &amp; &quot;C&quot;") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "x:Name=\"SlotPreviewImage\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_cap, "Stretch=\"Uniform\"") != null);
+
+    const no_cap = try buildImageFrameXaml(testing.allocator, .bottom, null);
+    defer testing.allocator.free(no_cap);
+    try testing.expect(std.mem.indexOf(u8, no_cap, "<TextBlock") == null);
+    try testing.expect(std.mem.indexOf(u8, no_cap, "BorderThickness=\"0,1,0,0\"") != null);
+}
+
+test "parseLabelRequest parses UTF-8 Japanese labels, clear, and rejects invalid inputs" {
+    const label = "規制図";
+    var b64_buf: [64]u8 = undefined;
+    const enc = std.base64.standard.Encoder.encode(&b64_buf, label);
+    const req = try std.fmt.allocPrint(testing.allocator, "SET_TAB_LABEL|id=t_001|{s}", .{enc});
+    defer testing.allocator.free(req);
+
+    var parsed = try parseLabelRequest(testing.allocator, req);
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqualStrings("id=t_001", parsed.tab_selector);
+    try testing.expectEqualStrings("規制図", parsed.label_utf8.?);
+
+    var cleared = try parseLabelRequest(testing.allocator, "SET_TAB_LABEL|0|clear");
+    defer cleared.deinit(testing.allocator);
+    try testing.expect(cleared.label_utf8 == null);
+
+    // Reject control char, extra field, empty
+    var ctrl_b64: [32]u8 = undefined;
+    const ctrl_enc = std.base64.standard.Encoder.encode(&ctrl_b64, "bad\nlabel");
+    const ctrl_req = try std.fmt.allocPrint(testing.allocator, "SET_TAB_LABEL|0|{s}", .{ctrl_enc});
+    defer testing.allocator.free(ctrl_req);
+    try testing.expectError(error.ControlCharForbidden, parseLabelRequest(testing.allocator, ctrl_req));
+    try testing.expectError(error.InvalidLabelUsage, parseLabelRequest(testing.allocator, "SET_TAB_LABEL|0|clear|extra"));
+    try testing.expectError(error.EmptyLabel, parseLabelRequest(testing.allocator, "SET_TAB_LABEL|0|"));
+}
+
+test "PendingLabelQueue coalesces by tab_id without leaking superseded labels" {
+    var q = PendingLabelQueue{};
+    defer q.clear(testing.allocator);
+
+    try q.upsert(testing.allocator, 1, try testing.allocator.dupe(u8, "旧ラベル"));
+    try q.upsert(testing.allocator, 1, try testing.allocator.dupe(u8, "基盤開発"));
+    try q.upsert(testing.allocator, 2, null);
+
+    try testing.expectEqual(@as(usize, 2), q.len());
+    var drained = q.drainTake();
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqualStrings("基盤開発", drained.items[0].label_utf8.?);
+    try testing.expect(drained.items[1].label_utf8 == null);
+    for (drained.items) |entry| {
+        if (entry.label_utf8) |l| testing.allocator.free(l);
+    }
+}

@@ -69,6 +69,9 @@ pub const IRangeBase = gen.IRangeBase;
 pub const IScrollBar = gen.IScrollBar;
 pub const IScrollEventArgs = gen.IScrollEventArgs;
 pub const IXamlReaderStatics = gen.IXamlReaderStatics;
+pub const IBitmapImage = gen.IBitmapImage;
+pub const IBitmapImageFactory = gen.IBitmapImageFactory;
+pub const BitmapCreateOptions = gen.BitmapCreateOptions;
 pub const IUriRuntimeClass = gen.IUriRuntimeClass;
 pub const IUriRuntimeClassFactory = gen.IUriRuntimeClassFactory;
 pub const IResourceManager = gen.IResourceManager;
@@ -109,6 +112,9 @@ pub const ISplitButton = native.ISplitButton;
 pub const IMenuFlyout = native.IMenuFlyout;
 pub const IMenuFlyoutItem = native.IMenuFlyoutItem;
 pub const IMenuFlyoutSeparator = native.IMenuFlyoutSeparator;
+pub const IImage = native.IImage;
+pub const IImageSource = native.IImageSource;
+pub const Stretch = native.Stretch;
 
 // --- XAML Islands interfaces (hand-written, IIDs from WinMD via win-zig-bindgen) ---
 pub const WindowId = native.WindowId;

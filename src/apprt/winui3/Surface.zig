@@ -23,6 +23,7 @@ pub fn Surface(comptime App: type) type {
         const key = @import("key.zig");
         const os = @import("os.zig");
         const tsf_logic = @import("tsf_logic.zig");
+        const tab_slot = @import("tab_slot.zig");
 
         const SearchOverlay = @import("SearchOverlay_generic.zig").SearchOverlay(Self);
 
@@ -135,6 +136,10 @@ pub fn Surface(comptime App: type) type {
         title: ?[:0]const u8 = null,
         /// True when `title` is heap-allocated and must be freed.
         title_is_heap: bool = false,
+        /// Optional pinned tab header label (`SET_TAB_LABEL`). While set, OSC 0/2
+        /// title updates keep `title` fresh internally without overwriting the
+        /// TabViewItem header text. Heap-allocated via `app.core_app.alloc`.
+        pinned_label: ?[:0]const u8 = null,
         /// Fixed buffer for short titles (avoids heap allocation on hot path).
         title_static_buf: [256]u8 = undefined,
         /// Fixed buffer for UTF-16 conversion of display titles (avoids heap allocation).
@@ -145,6 +150,8 @@ pub fn Surface(comptime App: type) type {
 
         /// Inner layout grid: col 0 = SwapChainPanel (1*), col 1 = ScrollBar (17px).
         surface_grid: ?*winrt.IInspectable = null,
+        /// Outer wrapper grid hosting `surface_grid` plus optional read-only right/bottom vector slots.
+        slots: tab_slot.SurfaceSlots = .{},
         /// The vertical ScrollBar XAML control (IInspectable, QI to IScrollBar/IRangeBase).
         scroll_bar_insp: ?*winrt.IInspectable = null,
         /// Cached COM interfaces for scrollbar to avoid repeated QIs.
@@ -421,6 +428,10 @@ pub fn Surface(comptime App: type) type {
 
             // Store references.
             self.surface_grid = grid_insp;
+            self.slots = tab_slot.SurfaceSlots.init(grid_insp) catch |err| blk: {
+                log.warn("SurfaceSlots.init failed ({}); tab slots disabled for this surface", .{err});
+                break :blk .{};
+            };
             self.scroll_bar_insp = sb_insp;
             self.scroll_bar_range_base = sb_insp.queryInterface(com.IRangeBase) catch null;
             self.scroll_bar_isb = sb_insp.queryInterface(com.IScrollBar) catch null;
@@ -629,7 +640,44 @@ pub fn Surface(comptime App: type) type {
         /// often in split view where the closed tab was on screen).
         /// Idempotent: tokens are zeroed, so the later call is a no-op.
         pub fn detachXamlHandlersOnUiThread(self: *Self) void {
+            self.slots.detachOnUiThread();
             self.unregisterXamlEventHandlers();
+        }
+
+        /// Top-most XAML visual element representing this tab in TabContentGrid.
+        pub fn contentRoot(self: *const Self) ?*winrt.IInspectable {
+            return self.slots.outer_grid orelse self.surface_grid orelse self.swap_chain_panel;
+        }
+
+        /// Update or clear a dynamic vector/image slot on the UI STA thread.
+        pub fn applySlotUpdate(
+            self: *Self,
+            xaml_reader: *com.IXamlReaderStatics,
+            edge: tab_slot.Edge,
+            size: tab_slot.SizeSpec,
+            payload: tab_slot.Payload,
+            avail_w_dip: f64,
+            avail_h_dip: f64,
+        ) !void {
+            return self.slots.applyUpdate(
+                self.app.core_app.alloc,
+                xaml_reader,
+                edge,
+                size,
+                payload,
+                avail_w_dip,
+                avail_h_dip,
+            );
+        }
+
+        /// Clear a slot without needing IXamlReaderStatics (UI STA thread).
+        pub fn clearSlot(self: *Self, edge: tab_slot.Edge) void {
+            self.slots.clearSlot(edge);
+        }
+
+        /// Re-clamp active slot bounds after window resize (UI STA thread).
+        pub fn updateSlotMaxBounds(self: *Self, avail_w_dip: f64, avail_h_dip: f64) void {
+            self.slots.updateMaxBounds(avail_w_dip, avail_h_dip);
         }
 
         fn unregisterXamlEventHandlers(self: *Self) void {
@@ -789,6 +837,7 @@ pub fn Surface(comptime App: type) type {
                 _ = sb.release();
                 self.scroll_bar_insp = null;
             }
+            self.slots.deinit();
             if (self.surface_grid) |sg| {
                 _ = sg.release();
                 self.surface_grid = null;
@@ -830,6 +879,10 @@ pub fn Surface(comptime App: type) type {
             }
             self.title = null;
             self.title_is_heap = false;
+            if (self.pinned_label) |lbl| {
+                alloc.free(@constCast(lbl));
+                self.pinned_label = null;
+            }
         }
 
         /// Construct a minimal `Self` for unit tests that exercise the
@@ -867,6 +920,16 @@ pub fn Surface(comptime App: type) type {
 
         pub fn getTitle(self: *Self) ?[:0]const u8 {
             return self.title;
+        }
+
+        pub fn getPinnedLabel(self: *const Self) ?[:0]const u8 {
+            return self.pinned_label;
+        }
+
+        /// Header title preferred for tab/split chrome: pinned label if set,
+        /// otherwise the live OSC surface title.
+        pub fn getHeaderTitle(self: *const Self) ?[:0]const u8 {
+            return self.pinned_label orelse self.title;
         }
 
         pub fn getContentScale(self: *const Self) !apprt.ContentScale {
@@ -1143,6 +1206,43 @@ pub fn Surface(comptime App: type) type {
                 self.title_is_heap = true;
             }
 
+            // While a pinned label (`SET_TAB_LABEL`) is active, keep `self.title`
+            // updated for CP queries / future `clear`, but do NOT overwrite the
+            // TabViewItem header.
+            if (self.pinned_label != null) return;
+
+            self.pushNormalTabHeader(title);
+        }
+
+        /// Set or clear the pinned tab header label (`SET_TAB_LABEL`).
+        /// Must be called on the UI STA thread.
+        pub fn setPinnedLabel(self: *Self, label_opt: ?[]const u8) void {
+            const alloc = self.app.core_app.alloc;
+            if (self.pinned_label) |old| {
+                alloc.free(@constCast(old));
+                self.pinned_label = null;
+            }
+            // Force refresh even if previous display string happened to match.
+            self.last_display_title_len = 0;
+
+            if (label_opt) |label| {
+                const trimmed = std.mem.trim(u8, label, " \t\r\n");
+                if (trimmed.len > 0) {
+                    self.pinned_label = alloc.dupeZ(u8, trimmed) catch {
+                        log.warn("setPinnedLabel: failed to allocate label copy (len={})", .{trimmed.len});
+                        return;
+                    };
+                    self.applyTabHeaderDisplay(self.pinned_label.?);
+                    return;
+                }
+            }
+
+            // Cleared: immediately restore normal OSC title display.
+            self.pushNormalTabHeader(self.title orelse "Terminal");
+        }
+
+        fn pushNormalTabHeader(self: *Self, title: [:0]const u8) void {
+            const alloc = self.app.core_app.alloc;
             // Build display title: prepend "PID:tab_id" when control plane is active.
             const cp_active = self.app.control_plane != null;
             const display_title: [:0]const u8 = if (cp_active) blk: {
@@ -1154,6 +1254,11 @@ pub fn Surface(comptime App: type) type {
             const display_owned = cp_active and display_title.ptr != title.ptr;
             defer if (display_owned) alloc.free(display_title);
 
+            self.applyTabHeaderDisplay(display_title);
+        }
+
+        fn applyTabHeaderDisplay(self: *Self, display_title: [:0]const u8) void {
+            const alloc = self.app.core_app.alloc;
             // Skip UTF-16 conversion and COM call if display title hasn't changed.
             const dt_bytes = display_title[0..display_title.len];
             if (self.last_display_title_len == dt_bytes.len and

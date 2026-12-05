@@ -1,5 +1,6 @@
 const std = @import("std");
 const os = @import("os.zig");
+const tab_slot = @import("tab_slot.zig");
 const D3D11RenderPass = @import("../../renderer/d3d11/RenderPass.zig");
 
 const zcp = @import("zig-control-plane");
@@ -157,6 +158,8 @@ pub const ControlPlane = struct {
         switch_tab = 3,
         focus_window = 4,
         set_tab_accent = 5,
+        drain_tab_slots = 6,
+        drain_tab_labels = 7,
     };
 
     // Capture function types for App.zig callbacks
@@ -192,6 +195,8 @@ pub const ControlPlane = struct {
     last_drained_cmd_id: u32 = 0,
     pending_ime_injects_lock: std.Thread.Mutex = .{},
     pending_ime_injects: std.ArrayListUnmanaged([]u8) = .{},
+    pending_slot_updates: tab_slot.PendingQueue = .{},
+    pending_label_updates: tab_slot.PendingLabelQueue = .{},
     callback_ctx: ?*anyopaque = null,
 
     // zig-control-plane library state
@@ -357,6 +362,15 @@ pub const ControlPlane = struct {
         if (std.mem.startsWith(u8, req, "SET_TAB_ACCENT|")) {
             return self.handleSetTabAccent(req, allocator);
         }
+        if (std.mem.startsWith(u8, req, "SET_TAB_SLOT|")) {
+            return self.handleSetTabSlot(req, allocator);
+        }
+        if (std.mem.startsWith(u8, req, "SET_TAB_IMAGE|")) {
+            return self.handleSetTabImage(req, allocator);
+        }
+        if (std.mem.startsWith(u8, req, "SET_TAB_LABEL|")) {
+            return self.handleSetTabLabel(req, allocator);
+        }
         if (self.cp) |*cp| {
             return self.handleRequestWith(request, allocator, cp, cpBackend);
         }
@@ -378,7 +392,7 @@ pub const ControlPlane = struct {
         if (std.mem.eql(u8, cmd, "CAPABILITIES")) {
             return std.fmt.allocPrint(
                 allocator,
-                "OK|{s}|CAPABILITIES|transport=polling|reads=STATE,CAPTURE_PANE,TAIL,HISTORY,WAIT_FOR,PANE_PID,CURSOR_POS,PANE_TITLE,LIST_TABS|writes=INPUT,RAW_INPUT,PASTE,SEND_KEYS,ACK_POLL|control=NEW_TAB,CLOSE_TAB,SWITCH_TAB,FOCUS|features=input_tab_routing{s}\n",
+                "OK|{s}|CAPABILITIES|transport=polling|reads=STATE,CAPTURE_PANE,TAIL,HISTORY,WAIT_FOR,PANE_PID,CURSOR_POS,PANE_TITLE,LIST_TABS|writes=INPUT,RAW_INPUT,PASTE,SEND_KEYS,ACK_POLL|control=NEW_TAB,CLOSE_TAB,SWITCH_TAB,FOCUS,SET_TAB_ACCENT,SET_TAB_SLOT,SET_TAB_IMAGE,SET_TAB_LABEL|features=input_tab_routing,tab_slots,tab_images,tab_labels{s}\n",
                 .{ self.session_name orelse "ghostty", if (self.list_tab_ids_fn != null) ",display_tab_ids" else "" },
             ) catch "ERR|oom\n";
         }
@@ -477,6 +491,8 @@ pub const ControlPlane = struct {
         }
 
         self.clearPendingInputs();
+        self.pending_slot_updates.clear(self.allocator);
+        self.pending_label_updates.clear(self.allocator);
         self.clearResponseCache();
         if (self.session_name) |sn| {
             self.allocator.free(sn);
@@ -955,6 +971,190 @@ pub const ControlPlane = struct {
         const packed_param: usize = (@as(usize, tab_idx & 0xFFFF_FFFF) << 32) | @as(usize, argb);
         _ = postMessageWarn(self.hwnd, os.WM_APP_CONTROL_ACTION, @intFromEnum(Action.set_tab_accent), @bitCast(packed_param), "WM_APP_CONTROL_ACTION");
         return std.fmt.allocPrint(allocator, "OK|tab={d}|argb=0x{x:0>8}\n", .{ tab_idx, argb }) catch return "ERR|oom\n";
+    }
+
+    /// Handle `SET_TAB_SLOT|<tab>|<edge>|<size>|<b64_xaml|clear>`.
+    /// Validates and decodes XAML on the pipe thread, coalesces by `(tab_id, edge)`,
+    /// and posts `WM_APP_CONTROL_ACTION(drain_tab_slots)` to the UI STA thread.
+    fn handleSetTabSlot(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
+        var parsed = tab_slot.parseRequest(self.allocator, req) catch |err| {
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
+        errdefer parsed.deinit(self.allocator);
+
+        const tab_id: u64 = self.resolveTabId(parsed.tab_selector, allocator) catch |err| {
+            parsed.deinit(self.allocator);
+            const msg: []const u8 = switch (err) {
+                error.InvalidTabId => "ERR|invalid_tab_id\n",
+                error.InvalidTabIndex => "ERR|invalid_tab_index\n",
+                error.TabIdsUnavailable => "ERR|tab_ids_unavailable\n",
+                error.NotInitialized => "ERR|not_initialized\n",
+                error.TabNotFound => "ERR|tab_not_found\n",
+                error.OutOfMemory => "ERR|oom\n",
+            };
+            return allocator.dupe(u8, msg) catch return "ERR|oom\n";
+        };
+
+        const byte_len: usize = if (parsed.xaml_utf8) |x| x.len else 0;
+        const payload: tab_slot.Payload = if (parsed.xaml_utf8) |x| .{ .xaml = x } else .clear;
+        self.pending_slot_updates.upsert(
+            self.allocator,
+            tab_id,
+            parsed.edge,
+            parsed.size,
+            payload,
+        ) catch |err| {
+            parsed.deinit(self.allocator);
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
+        parsed.xaml_utf8 = null; // Ownership transferred to pending_slot_updates.
+
+        _ = postMessageWarn(
+            self.hwnd,
+            os.WM_APP_CONTROL_ACTION,
+            @intFromEnum(Action.drain_tab_slots),
+            0,
+            "WM_APP_CONTROL_ACTION",
+        );
+        return std.fmt.allocPrint(
+            allocator,
+            "OK|tab_id=t_{d:0>3}|edge={s}|bytes={d}\n",
+            .{ tab_id, parsed.edge.name(), byte_len },
+        ) catch return "ERR|oom\n";
+    }
+
+    /// Handle `SET_TAB_IMAGE|<tab>|<edge>|<size>|<path_b64|clear>[|<caption_b64>]`.
+    /// Validates the local image path and file existence on the pipe thread without
+    /// weakening `SET_TAB_SLOT` XAML checks, then queues the update for the UI STA thread.
+    fn handleSetTabImage(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
+        var parsed = tab_slot.parseImageRequest(self.allocator, req) catch |err| {
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
+        errdefer parsed.deinit(self.allocator);
+
+        if (parsed.image) |img| {
+            tab_slot.checkLocalImageFileExists(img.path_utf8) catch |err| {
+                parsed.deinit(self.allocator);
+                return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+            };
+        }
+
+        const tab_id: u64 = self.resolveTabId(parsed.tab_selector, allocator) catch |err| {
+            parsed.deinit(self.allocator);
+            const msg: []const u8 = switch (err) {
+                error.InvalidTabId => "ERR|invalid_tab_id\n",
+                error.InvalidTabIndex => "ERR|invalid_tab_index\n",
+                error.TabIdsUnavailable => "ERR|tab_ids_unavailable\n",
+                error.NotInitialized => "ERR|not_initialized\n",
+                error.TabNotFound => "ERR|tab_not_found\n",
+                error.OutOfMemory => "ERR|oom\n",
+            };
+            return allocator.dupe(u8, msg) catch return "ERR|oom\n";
+        };
+
+        const payload: tab_slot.Payload = if (parsed.image) |img| .{ .image = img } else .clear;
+        const kind_name = payload.kindName();
+        self.pending_slot_updates.upsert(
+            self.allocator,
+            tab_id,
+            parsed.edge,
+            parsed.size,
+            payload,
+        ) catch |err| {
+            parsed.deinit(self.allocator);
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
+        parsed.image = null; // Ownership transferred to pending_slot_updates.
+
+        _ = postMessageWarn(
+            self.hwnd,
+            os.WM_APP_CONTROL_ACTION,
+            @intFromEnum(Action.drain_tab_slots),
+            0,
+            "WM_APP_CONTROL_ACTION",
+        );
+        return std.fmt.allocPrint(
+            allocator,
+            "OK|tab_id=t_{d:0>3}|edge={s}|kind={s}\n",
+            .{ tab_id, parsed.edge.name(), kind_name },
+        ) catch return "ERR|oom\n";
+    }
+
+    /// Handle `SET_TAB_LABEL|<tab>|<label_b64|clear>`.
+    /// Pins a short tab header label that OSC 0/2 title updates cannot overwrite
+    /// until `clear` is sent.
+    fn handleSetTabLabel(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
+        var parsed = tab_slot.parseLabelRequest(self.allocator, req) catch |err| {
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
+        errdefer parsed.deinit(self.allocator);
+
+        const tab_id: u64 = self.resolveTabId(parsed.tab_selector, allocator) catch |err| {
+            parsed.deinit(self.allocator);
+            const msg: []const u8 = switch (err) {
+                error.InvalidTabId => "ERR|invalid_tab_id\n",
+                error.InvalidTabIndex => "ERR|invalid_tab_index\n",
+                error.TabIdsUnavailable => "ERR|tab_ids_unavailable\n",
+                error.NotInitialized => "ERR|not_initialized\n",
+                error.TabNotFound => "ERR|tab_not_found\n",
+                error.OutOfMemory => "ERR|oom\n",
+            };
+            return allocator.dupe(u8, msg) catch return "ERR|oom\n";
+        };
+
+        const mode_str: []const u8 = if (parsed.label_utf8 != null) "set" else "clear";
+        self.pending_label_updates.upsert(self.allocator, tab_id, parsed.label_utf8) catch |err| {
+            parsed.deinit(self.allocator);
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
+        parsed.label_utf8 = null; // Ownership transferred to pending_label_updates.
+
+        _ = postMessageWarn(
+            self.hwnd,
+            os.WM_APP_CONTROL_ACTION,
+            @intFromEnum(Action.drain_tab_labels),
+            0,
+            "WM_APP_CONTROL_ACTION",
+        );
+        return std.fmt.allocPrint(
+            allocator,
+            "OK|tab_id=t_{d:0>3}|label={s}\n",
+            .{ tab_id, mode_str },
+        ) catch return "ERR|oom\n";
+    }
+
+    /// Take all queued tab label updates for UI-thread application.
+    pub fn drainPendingLabelUpdates(self: *ControlPlane) std.ArrayListUnmanaged(tab_slot.PendingLabelUpdate) {
+        return self.pending_label_updates.drainTake();
+    }
+
+    fn resolveTabId(
+        self: *ControlPlane,
+        tab_sel: []const u8,
+        allocator: Allocator,
+    ) error{ InvalidTabId, InvalidTabIndex, TabIdsUnavailable, NotInitialized, TabNotFound, OutOfMemory }!u64 {
+        const list_fn = self.list_tab_ids_fn orelse return error.TabIdsUnavailable;
+        const cb_ctx = self.callback_ctx orelse return error.NotInitialized;
+        const ids = try list_fn(cb_ctx, allocator);
+        defer allocator.free(ids);
+
+        if (std.mem.startsWith(u8, tab_sel, "id=")) {
+            const id_val = tab_sel[3..];
+            const raw_num = if (std.mem.startsWith(u8, id_val, "t_")) id_val[2..] else id_val;
+            const want_id = std.fmt.parseInt(u64, raw_num, 10) catch return error.InvalidTabId;
+            for (ids) |tid| {
+                if (tid == want_id) return tid;
+            }
+            return error.TabNotFound;
+        }
+        const idx = std.fmt.parseInt(usize, tab_sel, 10) catch return error.InvalidTabIndex;
+        if (idx >= ids.len) return error.TabNotFound;
+        return ids[idx];
+    }
+
+    /// Take all queued slot updates for UI-thread application.
+    pub fn drainPendingSlotUpdates(self: *ControlPlane) std.ArrayListUnmanaged(tab_slot.PendingUpdate) {
+        return self.pending_slot_updates.drainTake();
     }
 
     fn parseAccentColor(raw: []const u8) ?u32 {

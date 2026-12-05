@@ -79,7 +79,7 @@ pub fn updateSelectedTab(self: anytype, idx: usize) void {
         log.warn("updateSelectedTab: idx={} has no panel", .{idx});
         return;
     };
-    const panel: *winrt.IInspectable = surface.surface_grid orelse surface.swap_chain_panel orelse {
+    const panel: *winrt.IInspectable = surface.contentRoot() orelse {
         log.warn("updateSelectedTab: idx={} has no panel", .{idx});
         return;
     };
@@ -150,7 +150,7 @@ fn attachSplitPanels(self: anytype, grid_opt: ?*com.IGrid, children: *com.IVecto
     var panels: [split_view.MAX_PANES]*winrt.IInspectable = undefined;
     for (0..n) |k| {
         surfaces[k] = self.getSurface(self.split_start + k) orelse return false;
-        panels[k] = surfaces[k].surface_grid orelse surfaces[k].swap_chain_panel orelse return false;
+        panels[k] = surfaces[k].contentRoot() orelse return false;
     }
 
     const grid_class = winrt.hstring("Microsoft.UI.Xaml.Controls.Grid") catch return false;
@@ -197,7 +197,7 @@ pub fn refreshSplitHeaders(self: anytype) void {
         const active = idx == self.active_surface_idx;
 
         var buf: [256]u8 = undefined;
-        const text = split_view.headerText(&buf, idx, if (surface.getTitle()) |t| t[0..t.len] else null);
+        const text = split_view.headerText(&buf, idx, if (surface.getHeaderTitle()) |t| t[0..t.len] else null);
         var wbuf: [256]u16 = undefined;
         const wlen = std.unicode.utf8ToUtf16Le(&wbuf, text) catch continue;
         if (winrt.createHString(wbuf[0..wlen])) |hs| {

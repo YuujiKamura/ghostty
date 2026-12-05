@@ -33,6 +33,7 @@ const tabview_runtime = @import("tabview_runtime.zig");
 const profile_menu = @import("profile_menu.zig");
 const tab_index = @import("tab_index.zig");
 const split_view = @import("split_view.zig");
+const tab_slot = @import("tab_slot.zig");
 const session_restore = @import("session_restore.zig");
 const renderer_perf = @import("../../renderer/perf.zig");
 const tab_manager = @import("tab_manager.zig");
@@ -236,6 +237,7 @@ pub const SplitMode = split_view.Mode;
 
 test {
     _ = split_view;
+    _ = tab_slot;
     _ = session_restore;
     _ = tabview_runtime;
 }
@@ -379,6 +381,8 @@ resource_manager_requested_token: ?i64 = null,
 
 /// Cached VisualTreeHelper statics for hit-testing in drag bar.
 vth_statics: ?*com.IVisualTreeHelperStatics = null,
+/// Cached XamlReader statics for dynamic tab vector slot injection (SET_TAB_SLOT).
+xaml_reader_statics: ?*com.IXamlReaderStatics = null,
 /// Optional side-channel control plane for session-aware automation.
 /// Uses the Zig-native control plane (replaces Rust DLL).
 control_plane: ?*ControlPlaneNative = null,
@@ -1540,8 +1544,8 @@ fn createInitialSurfaceContent(self: *App, tab_view: ?*com.ITabView) !void {
         }
     }
 
-    // Prefer surface_grid (SwapChainPanel + ScrollBar layout) over bare SwapChainPanel.
-    const panel: *winrt.IInspectable = surface.surface_grid orelse surface.swap_chain_panel orelse return;
+    // Prefer outer_grid (slots + surface_grid) over bare SwapChainPanel.
+    const panel: *winrt.IInspectable = surface.contentRoot() orelse return;
 
     if (tab_view) |tv| {
         // Issue #28 architecture: TabViewItem.Content = dummy Border,
@@ -1958,6 +1962,10 @@ fn fullCleanup(self: *App) void {
     if (self.vth_statics) |vth| {
         vth.release();
         self.vth_statics = null;
+    }
+    if (self.xaml_reader_statics) |xr| {
+        xr.release();
+        self.xaml_reader_statics = null;
     }
     if (self.drag_bar) |db| {
         db.release();
@@ -2755,6 +2763,124 @@ pub fn applyTabAccent(self: *App, tab_idx: usize, argb: u32) void {
             grid.SetBorderBrush(@ptrCast(brush)) catch {};
             grid.SetBorderThickness(strip) catch {};
         } else |_| {}
+    }
+}
+
+fn ensureXamlReader(self: *App) !*com.IXamlReaderStatics {
+    if (self.xaml_reader_statics) |xr| return xr;
+    const class_name = try winrt.hstring("Microsoft.UI.Xaml.Markup.XamlReader");
+    defer winrt.deleteHString(class_name);
+    const statics = try winrt.getActivationFactory(com.IXamlReaderStatics, class_name);
+    self.xaml_reader_statics = statics;
+    return statics;
+}
+
+fn findSurfaceByTabId(self: *App, tab_id: u64) ?*Surface {
+    self.surfaces_mutex.lock();
+    defer self.surfaces_mutex.unlock();
+    for (self.surfaces_snapshot) |s| {
+        if (s.tab_id == tab_id) return s;
+    }
+    return null;
+}
+
+fn currentContentDipBounds(self: *App) struct { w: f64, h: f64 } {
+    if (self.tab_content_grid) |tcg| {
+        if (tcg.queryInterface(com.IFrameworkElement)) |fe| {
+            defer fe.release();
+            const aw = fe.ActualWidth() catch 0.0;
+            const ah = fe.ActualHeight() catch 0.0;
+            if (aw > 0.0 and ah > 0.0) return .{ .w = aw, .h = ah };
+        } else |_| {}
+    }
+    if (self.hwnd) |hwnd| {
+        var rect: os.RECT = .{};
+        if (os.GetClientRect(hwnd, &rect) != 0) {
+            const dpi = os.GetDpiForWindow(hwnd);
+            const scale: f64 = if (dpi > 0) @as(f64, @floatFromInt(dpi)) / 96.0 else 1.0;
+            const w = @as(f64, @floatFromInt(@max(1, rect.right - rect.left))) / scale;
+            const h_total = @as(f64, @floatFromInt(@max(1, rect.bottom - rect.top))) / scale;
+            const h = @max(1.0, h_total - 40.0);
+            return .{ .w = w, .h = h };
+        }
+    }
+    return .{ .w = tab_slot.FALLBACK_WIDTH_DIP, .h = tab_slot.FALLBACK_HEIGHT_DIP };
+}
+
+/// Apply all coalesced SET_TAB_SLOT / SET_TAB_IMAGE updates on the UI STA thread.
+pub fn drainTabSlots(self: *App) void {
+    const cp = self.control_plane orelse return;
+    var updates = cp.drainPendingSlotUpdates();
+    defer updates.deinit(cp.allocator);
+    if (updates.items.len == 0) return;
+
+    const bounds = self.currentContentDipBounds();
+    for (updates.items) |*entry| {
+        defer entry.payload.deinit(cp.allocator);
+
+        const surface = self.findSurfaceByTabId(entry.tab_id) orelse {
+            log.warn("drainTabSlots: tab_id=t_{d:0>3} no longer exists; dropped", .{entry.tab_id});
+            continue;
+        };
+        if (surface.closed) continue;
+
+        if (entry.payload == .clear) {
+            surface.clearSlot(entry.edge);
+            log.info("drainTabSlots: cleared tab_id=t_{d:0>3} edge={s}", .{ entry.tab_id, entry.edge.name() });
+            continue;
+        }
+
+        const xr = self.ensureXamlReader() catch |err| {
+            log.warn("drainTabSlots: ensureXamlReader failed err={}", .{err});
+            continue;
+        };
+        surface.applySlotUpdate(xr, entry.edge, entry.size, entry.payload, bounds.w, bounds.h) catch |err| {
+            log.warn("drainTabSlots: applySlotUpdate failed tab_id=t_{d:0>3} edge={s} kind={s} err={}", .{
+                entry.tab_id,
+                entry.edge.name(),
+                entry.payload.kindName(),
+                err,
+            });
+            continue;
+        };
+        switch (entry.payload) {
+            .xaml => |x| log.info("drainTabSlots: applied tab_id=t_{d:0>3} edge={s} kind=xaml bytes={d}", .{
+                entry.tab_id,
+                entry.edge.name(),
+                x.len,
+            }),
+            .image => |img| log.info("drainTabSlots: applied tab_id=t_{d:0>3} edge={s} kind=image path={s}", .{
+                entry.tab_id,
+                entry.edge.name(),
+                img.path_utf8,
+            }),
+            .clear => {},
+        }
+    }
+}
+
+/// Apply all coalesced SET_TAB_LABEL updates on the UI STA thread.
+pub fn drainTabLabels(self: *App) void {
+    const cp = self.control_plane orelse return;
+    var updates = cp.drainPendingLabelUpdates();
+    defer updates.deinit(cp.allocator);
+    if (updates.items.len == 0) return;
+
+    for (updates.items) |entry| {
+        defer if (entry.label_utf8) |l| cp.allocator.free(l);
+
+        const surface = self.findSurfaceByTabId(entry.tab_id) orelse {
+            log.warn("drainTabLabels: tab_id=t_{d:0>3} no longer exists; dropped", .{entry.tab_id});
+            continue;
+        };
+        if (surface.closed) continue;
+
+        surface.setPinnedLabel(entry.label_utf8);
+        if (entry.label_utf8) |l| {
+            log.info("drainTabLabels: pinned tab_id=t_{d:0>3} label=\"{s}\"", .{ entry.tab_id, l });
+        } else {
+            log.info("drainTabLabels: cleared tab_id=t_{d:0>3}", .{entry.tab_id});
+        }
     }
 }
 
@@ -3724,6 +3850,12 @@ pub fn handleWndProcMessage(self: *App, hwnd: os.HWND, msg: os.UINT, wparam: os.
                     const argb: u32 = @truncate(param);
                     self.applyTabAccent(tab_idx, argb);
                 },
+                .drain_tab_slots => {
+                    self.drainTabSlots();
+                },
+                .drain_tab_labels => {
+                    self.drainTabLabels();
+                },
             }
             return 0;
         },
@@ -3805,8 +3937,18 @@ fn handleSize(self: *App, hwnd: os.HWND, _: os.WPARAM, lparam: os.LPARAM) os.LRE
             else
                 0;
             const island_height = if (height > top_offset) height - top_offset else 0;
-            framework.SetWidth(@floatCast(@as(f64, @floatFromInt(width)) / scale)) catch {};
-            framework.SetHeight(@floatCast(@as(f64, @floatFromInt(island_height)) / scale)) catch {};
+            const width_dip: f64 = @as(f64, @floatFromInt(width)) / scale;
+            const height_dip: f64 = @as(f64, @floatFromInt(island_height)) / scale;
+            framework.SetWidth(@floatCast(width_dip)) catch {};
+            framework.SetHeight(@floatCast(height_dip)) catch {};
+            const content_h_dip = @max(1.0, height_dip - 40.0);
+            const tab_count = self.countSurfaces();
+            var idx: usize = 0;
+            while (idx < tab_count) : (idx += 1) {
+                if (self.getSurface(idx)) |s| {
+                    s.updateSlotMaxBounds(width_dip, content_h_dip);
+                }
+            }
         }
     }
 

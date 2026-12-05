@@ -697,3 +697,70 @@ pub const IMenuFlyoutSeparator = extern struct {
 
 // CharacterReceived and TextComposition delegate IIDs are now auto-generated
 // in com_generated.zig via TypedEventHandler pinterface IID computation.
+
+/// Microsoft.UI.Xaml.Media.Stretch enum values (WinMD verified: WindowsAppSDK 1.6.250108002).
+pub const Stretch = struct {
+    pub const None: i32 = 0;
+    pub const Fill: i32 = 1;
+    pub const Uniform: i32 = 2;
+    pub const UniformToFill: i32 = 3;
+};
+
+/// Microsoft.UI.Xaml.Media.IImageSource (WinMD verified via win-zig-bindgen).
+pub const IImageSource = extern struct {
+    pub const IID = GUID{ .data1 = 0x6c2038f6, .data2 = 0xd6d5, .data3 = 0x55e9, .data4 = .{ 0x9b, 0x9e, 0x08, 0x2f, 0x12, 0xdb, 0xff, 0x60 } };
+    lpVtbl: *const VTable,
+    pub const VTable = extern struct {
+        QueryInterface: *const fn (*anyopaque, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+        AddRef: *const fn (*anyopaque) callconv(.winapi) u32,
+        Release: *const fn (*anyopaque) callconv(.winapi) u32,
+        GetIids: VtblPlaceholder,
+        GetRuntimeClassName: VtblPlaceholder,
+        GetTrustLevel: VtblPlaceholder,
+    };
+    pub fn release(self: *@This()) void {
+        comRelease(self);
+    }
+    pub fn queryInterface(self: *@This(), comptime T: type) !*T {
+        return comQueryInterface(self, T);
+    }
+};
+
+/// Microsoft.UI.Xaml.Controls.IImage (WinMD verified via win-zig-bindgen against
+/// WindowsAppSDK 1.6.250108002 Microsoft.UI.Xaml.winmd).
+pub const IImage = extern struct {
+    pub const IID = GUID{ .data1 = 0x220d3d8d, .data2 = 0x66de, .data3 = 0x53a1, .data4 = .{ 0xa2, 0x15, 0xba, 0x9c, 0x16, 0x55, 0x65, 0xab } };
+    lpVtbl: *const VTable,
+    pub const VTable = extern struct {
+        QueryInterface: *const fn (*anyopaque, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+        AddRef: *const fn (*anyopaque) callconv(.winapi) u32,
+        Release: *const fn (*anyopaque) callconv(.winapi) u32,
+        GetIids: VtblPlaceholder,
+        GetRuntimeClassName: VtblPlaceholder,
+        GetTrustLevel: VtblPlaceholder,
+        Source: *const fn (*anyopaque, *?*anyopaque) callconv(.winapi) HRESULT,
+        SetSource: *const fn (*anyopaque, ?*anyopaque) callconv(.winapi) HRESULT,
+        Stretch: *const fn (*anyopaque, *i32) callconv(.winapi) HRESULT,
+        SetStretch: *const fn (*anyopaque, i32) callconv(.winapi) HRESULT,
+        NineGrid: *const fn (*anyopaque, *gen.Thickness) callconv(.winapi) HRESULT,
+        SetNineGrid: *const fn (*anyopaque, gen.Thickness) callconv(.winapi) HRESULT,
+        ImageFailed: *const fn (*anyopaque, ?*anyopaque, *EventRegistrationToken) callconv(.winapi) HRESULT,
+        RemoveImageFailed: *const fn (*anyopaque, EventRegistrationToken) callconv(.winapi) HRESULT,
+        ImageOpened: *const fn (*anyopaque, ?*anyopaque, *EventRegistrationToken) callconv(.winapi) HRESULT,
+        RemoveImageOpened: *const fn (*anyopaque, EventRegistrationToken) callconv(.winapi) HRESULT,
+        GetAsCastingSource: *const fn (*anyopaque, *?*anyopaque) callconv(.winapi) HRESULT,
+        GetAlphaMask: *const fn (*anyopaque, *?*anyopaque) callconv(.winapi) HRESULT,
+    };
+    pub fn release(self: *@This()) void {
+        comRelease(self);
+    }
+    pub fn queryInterface(self: *@This(), comptime T: type) !*T {
+        return comQueryInterface(self, T);
+    }
+    pub fn SetSource(self: *@This(), value: ?*anyopaque) !void {
+        try hrCheck(self.lpVtbl.SetSource(@ptrCast(self), value));
+    }
+    pub fn SetStretch(self: *@This(), value: i32) !void {
+        try hrCheck(self.lpVtbl.SetStretch(@ptrCast(self), value));
+    }
+};
