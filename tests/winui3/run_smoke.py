@@ -388,6 +388,11 @@ def uia_scroll_into_view(el) -> None:
 # (page turning, like a published Google Slides deck), followed by tall solid
 # colour bands so a scroll changes the pixel under a fixed point. Colours stay
 # clear of the splitter grip colour.
+# Keyboard fixture: a focused textarea (exposed to UIA as "keys box").
+WEB_KEYS_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>keys</title></head>
+<body style="margin:0;background:#202830"><textarea id="ta" aria-label="keys box" autofocus
+style="display:block;width:95%;height:200px;font:20px monospace"></textarea></body></html>"""
+
 WEB_SLIDE_RGBS = [(0x20, 0x50, 0xC0), (0x20, 0xC0, 0x50), (0xC0, 0x50, 0x20)]
 WEB_FIXTURE_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;padding:0}
@@ -505,6 +510,10 @@ class Suite:
         if not exe.is_file():
             raise SystemExit(f"ghostty.exe not found at {exe}; build first with ./build-winui3.sh")
         env = dict(os.environ, GHOSTTY_CONTROL_PLANE="1", KS_NO_ACTIVATE="1")
+        # Keep the test's WebView2 profile out of the user's signed-in one
+        # (%LOCALAPPDATA%\ghostty-win\webview2); Ghostty leaves a preset value alone.
+        self.webview_profile = Path(tempfile.mkdtemp(prefix="ghostty-smoke-webview2-"))
+        env["WEBVIEW2_USER_DATA_FOLDER"] = str(self.webview_profile)
         print(f"=== Launching {exe} ===", flush=True)
         self.exe = exe
         self.proc = subprocess.Popen([str(exe)], env=env)
@@ -793,6 +802,7 @@ class Suite:
             import threading
 
             (self.fixtures / "web.html").write_text(WEB_FIXTURE_HTML, "utf-8")
+            (self.fixtures / "keys.html").write_text(WEB_KEYS_HTML, "utf-8")
             handler = functools.partial(_QuietHandler, directory=str(self.fixtures))
             self.web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
             threading.Thread(target=self.web.serve_forever, daemon=True).start()
@@ -893,6 +903,99 @@ class Suite:
         caps = cp_request(self.pipe, "CAPABILITIES")
         check("SET_TAB_WEB" in caps and "tab_web" in caps, "CAPABILITIES advertises SET_TAB_WEB")
         check(self.alive(), "process alive after web error matrix")
+
+    # -- keyboard routing for web previews (FOCUS_TAB_WEB), in the background:
+    # keys are posted to the UI thread's focus HWND, never SendInput.
+    def _ui_focus_hwnd(self):
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("flags", wt.DWORD), ("hwndActive", wt.HWND), ("hwndFocus", wt.HWND),
+                        ("hwndCapture", wt.HWND), ("hwndMenuOwner", wt.HWND), ("hwndMoveSize", wt.HWND),
+                        ("hwndCaret", wt.HWND), ("rcCaret", wt.RECT)]
+        gi = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+        user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(self.hwnd, None), ctypes.byref(gi))
+        return gi.hwndFocus
+
+    def _post_text(self, text: str) -> None:
+        h = self._ui_focus_hwnd()
+        for ch in text:
+            user32.PostMessageW(h, 0x0102, ord(ch), 1)  # WM_CHAR
+            time.sleep(0.04)
+
+    def _post_key(self, vk: int, extended: bool = True) -> None:
+        h = self._ui_focus_hwnd()
+        lp = 1 | (0x1000000 if extended else 0)
+        user32.PostMessageW(h, 0x0100, vk, lp)               # WM_KEYDOWN
+        user32.PostMessageW(h, 0x0101, vk, lp | 0xC0000000)  # WM_KEYUP
+        time.sleep(0.15)
+
+    def _keys_box_value(self):
+        uia, root = uia_root(self.hwnd)
+        el = uia_find(uia, root, name="keys box")
+        if not el:
+            return None
+        _, UIA = _uia()
+        pat = el.GetCurrentPattern(10002)  # UIA_ValuePatternId
+        return pat.QueryInterface(UIA.IUIAutomationValuePattern).CurrentValue if pat else None
+
+    def t_tab_web_keys(self):
+        """FOCUS_TAB_WEB moves the keyboard between a web preview and the
+        terminal; text, arrows, Delete and Backspace reach the page only while
+        it has focus; window activation (WM_SETFOCUS) returns the keyboard to
+        the web preview that had it."""
+        self.ensure_session()
+        _, active = list_tabs(self.pipe)
+        for e in ("right", "bottom"):
+            cp_request(self.pipe, f"SET_TAB_IMAGE|{active}|{e}|0|clear")
+        # Profile: the preset WEBVIEW2_USER_DATA_FOLDER is used, not overwritten.
+        for edge in ("right", "bottom"):
+            resp = cp_request(self.pipe, f"SET_TAB_WEB|{active}|{edge}|560|{b64(self._web_url('keys.html'))}").strip()
+            check(resp.startswith("OK|") and "kind=web" in resp, f"{edge}: show keys page: {resp}")
+            wait_for(lambda: self._keys_box_value() is not None, 15, f"{edge}: keys page loaded")
+            # 1) keyboard to the web preview
+            resp = cp_request(self.pipe, f"FOCUS_TAB_WEB|{active}|{edge}").strip()
+            check(resp.startswith("OK|") and f"focus={edge}" in resp, f"{edge}: FOCUS_TAB_WEB -> {resp}")
+            wait_for(lambda: class_name(self._ui_focus_hwnd()) == "Chrome_WidgetWin_0", 5, f"{edge}: WebView2 has the keyboard")
+            mark = f"|{edge[0]}abc"
+            self._post_text(mark)
+            wait_for(lambda: (self._keys_box_value() or "").endswith(mark), 5, f"{edge}: text reached the page")
+            self._post_key(0x25)  # Left
+            self._post_key(0x25)
+            self._post_text("X")
+            wait_for(lambda: (self._keys_box_value() or "").endswith(f"|{edge[0]}aXbc"), 5, f"{edge}: arrows moved the caret")
+            self._post_key(0x2E)  # Delete
+            wait_for(lambda: (self._keys_box_value() or "").endswith(f"|{edge[0]}aXc"), 5, f"{edge}: Delete")
+            self._post_key(0x08, extended=False)  # Backspace
+            wait_for(lambda: (self._keys_box_value() or "").endswith(f"|{edge[0]}ac"), 5, f"{edge}: Backspace")
+            check(True, f"{edge}: text, arrows, Delete, Backspace reached the page")
+            # 2) window activation keeps the keyboard on the web preview
+            user32.SendMessageW(self.hwnd, 0x0007, 0, 0)  # WM_SETFOCUS
+            time.sleep(0.5)
+            check(class_name(self._ui_focus_hwnd()) == "Chrome_WidgetWin_0", f"{edge}: WM_SETFOCUS kept the web preview focused")
+            # 3) keyboard back to the terminal: page gets nothing more
+            before = self._keys_box_value()
+            resp = cp_request(self.pipe, f"FOCUS_TAB_WEB|{active}|terminal").strip()
+            check(resp.startswith("OK|") and "focus=terminal" in resp, f"{edge}: FOCUS_TAB_WEB terminal -> {resp}")
+            wait_for(lambda: class_name(self._ui_focus_hwnd()) != "Chrome_WidgetWin_0", 5, f"{edge}: terminal has the keyboard")
+            self._post_text("zq")
+            time.sleep(0.8)
+            check(self._keys_box_value() == before, f"{edge}: page got no keys while the terminal had focus")
+            user32.SendMessageW(self.hwnd, 0x0007, 0, 0)  # WM_SETFOCUS
+            time.sleep(0.5)
+            check(class_name(self._ui_focus_hwnd()) != "Chrome_WidgetWin_0", f"{edge}: WM_SETFOCUS kept the terminal focused")
+            self._post_text("\b\b")  # tidy the prompt
+            cp_request(self.pipe, f"SET_TAB_WEB|{active}|{edge}|0|clear")
+        # Errors
+        for req, want in [
+            (f"FOCUS_TAB_WEB|{active}|left", "ERR|invalid_focus_target"),
+            ("FOCUS_TAB_WEB|", "ERR|usage: FOCUS_TAB_WEB"),
+            ("FOCUS_TAB_WEB|99999|right", "ERR|"),
+        ]:
+            resp = cp_request(self.pipe, req).strip()
+            check(resp.startswith(want), f"{req} -> {resp}")
+        log = self.log_text()
+        check("webview2 user data folder left as is" in log, "preset WEBVIEW2_USER_DATA_FOLDER respected")
+        check((self.webview_profile / "EBWebView").is_dir(), f"WebView2 profile created in {self.webview_profile}")
+        check(self.alive(), "process alive after keyboard checks")
 
     def t_tab_web_interact(self):
         """The live page turns slides on click and scrolls, driven through UI
@@ -1006,6 +1109,7 @@ class Suite:
             self.run("tabslot-web-matrix", self.t_tab_web_matrix, attempts=1)
             self.run("tabslot-web-errors", self.t_tab_web_errors, attempts=1)
             self.run("tabslot-web-interact", self.t_tab_web_interact, attempts=1)
+            self.run("tabslot-web-keys", self.t_tab_web_keys, attempts=1)
             self.run("tabslot-web-no-runtime", self.t_tab_web_no_runtime, attempts=1)
             self.run("tabslot-chrome-matrix", self.t_slot_chrome_matrix, attempts=1, foreground=True)
             self.run("tabslot-capture-preview", self.t_capture_preview, attempts=1)
@@ -1017,6 +1121,9 @@ class Suite:
                 if self.web is not None:
                     self.web.shutdown()
             shutil.rmtree(self.fixtures, ignore_errors=True) if not self.args.keep_open else None
+            if not self.args.keep_open and getattr(self, "webview_profile", None):
+                time.sleep(1.0)  # let msedgewebview2 release the profile
+                shutil.rmtree(self.webview_profile, ignore_errors=True)
         passed = sum(r["Status"] == "PASS" for r in self.results)
         failed = sum(r["Status"] == "FAIL" for r in self.results)
         skipped = sum(r["Status"] == "SKIP" for r in self.results)
