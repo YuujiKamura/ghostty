@@ -2865,6 +2865,24 @@ pub fn drainTabSlots(self: *App) void {
     }
 }
 
+/// FOCUS_TAB_WEB on the UI thread: keyboard to the web preview of that tab's
+/// edge, or back to the terminal. Only the active tab takes the keyboard.
+fn focusTabWeb(self: *App, req: anytype) void {
+    const surface = self.findSurfaceByTabId(req.tab_id) orelse {
+        log.warn("focusTabWeb: tab_id=t_{d:0>3} not found", .{req.tab_id});
+        return;
+    };
+    if (self.activeSurface() != surface) {
+        log.info("focusTabWeb: tab_id=t_{d:0>3} is not the active tab; ignored", .{req.tab_id});
+        return;
+    }
+    if (req.target.edge()) |edge| {
+        if (!surface.slots.focusWeb(edge)) log.info("focusTabWeb: no web preview on edge={s}", .{edge.name()});
+    } else {
+        input_runtime.focusKeyboardTarget(self);
+    }
+}
+
 /// Apply all coalesced SET_TAB_LABEL updates on the UI STA thread.
 pub fn drainTabLabels(self: *App) void {
     const cp = self.control_plane orelse return;
@@ -3861,6 +3879,9 @@ pub fn handleWndProcMessage(self: *App, hwnd: os.HWND, msg: os.UINT, wparam: os.
                 },
                 .drain_tab_labels => {
                     self.drainTabLabels();
+                },
+                .focus_tab_web => {
+                    self.focusTabWeb(tab_slot.unpackFocusParam(param));
                 },
             }
             return 0;

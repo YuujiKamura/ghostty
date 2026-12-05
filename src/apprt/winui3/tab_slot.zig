@@ -1123,6 +1123,72 @@ pub fn parseWebRequest(allocator: Allocator, req: []const u8) ParseWebError!Pars
     };
 }
 
+/// Where `FOCUS_TAB_WEB` puts the keyboard: a web preview edge, or back on the
+/// terminal.
+pub const FocusTarget = enum {
+    right,
+    bottom,
+    terminal,
+
+    pub fn parse(raw: []const u8) ?FocusTarget {
+        const v = std.mem.trim(u8, raw, " \t\r\n");
+        inline for (.{ .right, .bottom, .terminal }) |t| {
+            if (std.ascii.eqlIgnoreCase(v, @tagName(t))) return t;
+        }
+        return null;
+    }
+
+    pub fn edge(self: FocusTarget) ?Edge {
+        return switch (self) {
+            .right => .right,
+            .bottom => .bottom,
+            .terminal => null,
+        };
+    }
+};
+
+pub const ParseFocusError = error{ InvalidFocusUsage, InvalidFocusTarget };
+
+pub const ParsedFocusRequest = struct {
+    tab_selector: []const u8,
+    target: FocusTarget,
+};
+
+/// `FOCUS_TAB_WEB|<tab>|<right|bottom|terminal>`: give the keyboard to the web
+/// preview on that edge, or back to the terminal.
+pub fn parseFocusRequest(req: []const u8) ParseFocusError!ParsedFocusRequest {
+    var it = std.mem.splitScalar(u8, std.mem.trimRight(u8, req, "\r\n"), '|');
+    const cmd = it.next() orelse return error.InvalidFocusUsage;
+    if (!std.mem.eql(u8, cmd, "FOCUS_TAB_WEB")) return error.InvalidFocusUsage;
+    const tab_sel = std.mem.trim(u8, it.next() orelse return error.InvalidFocusUsage, " \t");
+    if (tab_sel.len == 0) return error.InvalidFocusUsage;
+    const target_raw = it.next() orelse return error.InvalidFocusUsage;
+    if (it.next() != null) return error.InvalidFocusUsage;
+    const target = FocusTarget.parse(target_raw) orelse return error.InvalidFocusTarget;
+    return .{ .tab_selector = tab_sel, .target = target };
+}
+
+/// Pack (tab id, target) into the LPARAM of WM_APP_CONTROL_ACTION.
+pub fn packFocusParam(tab_id: u64, target: FocusTarget) usize {
+    return (@as(usize, @intCast(tab_id)) << 2) | @intFromEnum(target);
+}
+
+pub fn unpackFocusParam(param: usize) struct { tab_id: u64, target: FocusTarget } {
+    const raw: u2 = @truncate(param);
+    return .{
+        .tab_id = @intCast(param >> 2),
+        .target = if (raw <= @intFromEnum(FocusTarget.terminal)) @enumFromInt(raw) else .terminal,
+    };
+}
+
+/// Which edge's web preview should get the keyboard back when the window is
+/// activated again: the one that had focus when the window was left.
+pub fn webFocusEdge(right_has_web: bool, right_focused: bool, bottom_has_web: bool, bottom_focused: bool) ?Edge {
+    if (right_has_web and right_focused) return .right;
+    if (bottom_has_web and bottom_focused) return .bottom;
+    return null;
+}
+
 /// Environment variable that overrides WebView2 Runtime detection
 /// (`missing` / `present`), so the "no runtime" path can be tested on a PC
 /// that has the runtime installed.
@@ -1145,6 +1211,61 @@ pub fn webView2RuntimeOverride(value: ?[]const u8) ?bool {
 }
 
 var webview2_runtime_found = std.atomic.Value(bool).init(false);
+
+/// WebView2 reads its profile location from this variable when the control
+/// creates its environment.
+pub const WEBVIEW2_USER_DATA_ENV = "WEBVIEW2_USER_DATA_FOLDER";
+/// Profile folder under %LOCALAPPDATA%, shared by every Ghostty build folder
+/// (worktree, canary, installed), so sign-ins survive restarts and rebuilds.
+pub const WEBVIEW2_USER_DATA_SUBDIR = "ghostty-win\\webview2";
+
+/// The profile folder to use, or null to leave WebView2's choice alone:
+/// - `existing` (a user-set WEBVIEW2_USER_DATA_FOLDER) wins, so it is not
+///   overwritten;
+/// - without %LOCALAPPDATA% there is nothing sensible to pin to.
+/// Caller frees the result.
+pub fn resolveWebViewUserDataFolder(alloc: Allocator, existing: ?[]const u8, local_app_data: ?[]const u8) Allocator.Error!?[]u8 {
+    if (existing) |e| if (std.mem.trim(u8, e, " \t").len > 0) return null;
+    const base_raw = local_app_data orelse return null;
+    const base = std.mem.trimRight(u8, std.mem.trim(u8, base_raw, " \t"), "\\/");
+    if (base.len == 0) return null;
+    return try std.fmt.allocPrint(alloc, "{s}\\{s}", .{ base, WEBVIEW2_USER_DATA_SUBDIR });
+}
+
+var webview_profile_pinned = std.atomic.Value(bool).init(false);
+
+/// Point WebView2 at the shared profile folder (creating it) before the first
+/// WebView2 control of the process is created. Runs once; later calls are
+/// no-ops. Failures only cost persistence: WebView2 then falls back to its
+/// default folder next to the exe.
+pub fn pinWebViewUserDataFolder() void {
+    if (webview_profile_pinned.swap(true, .acq_rel)) return;
+    const alloc = std.heap.page_allocator;
+    const existing = std.process.getEnvVarOwned(alloc, WEBVIEW2_USER_DATA_ENV) catch null;
+    defer if (existing) |e| alloc.free(e);
+    const lad = std.process.getEnvVarOwned(alloc, "LOCALAPPDATA") catch null;
+    defer if (lad) |l| alloc.free(l);
+    const folder = (resolveWebViewUserDataFolder(alloc, existing, lad) catch null) orelse {
+        log.info("tab_slot: webview2 user data folder left as is (existing={?s})", .{existing});
+        return;
+    };
+    defer alloc.free(folder);
+    std.fs.cwd().makePath(folder) catch |err| {
+        log.warn("tab_slot: webview2 user data folder {s} not created: {}", .{ folder, err });
+        return;
+    };
+    const name_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, WEBVIEW2_USER_DATA_ENV) catch return;
+    defer alloc.free(name_w);
+    const value_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, folder) catch return;
+    defer alloc.free(value_w);
+    if (SetEnvironmentVariableW(name_w.ptr, value_w.ptr) == 0) {
+        log.warn("tab_slot: SetEnvironmentVariableW({s}) failed", .{WEBVIEW2_USER_DATA_ENV});
+        return;
+    }
+    log.info("tab_slot: webview2 user data folder={s}", .{folder});
+}
+
+extern "kernel32" fn SetEnvironmentVariableW(name: [*:0]const u16, value: ?[*:0]const u16) callconv(.winapi) std.os.windows.BOOL;
 
 /// Whether a WebView2 Runtime (Edge) is installed, so `SET_TAB_WEB` can answer
 /// `ERR|webview2_runtime_missing` instead of leaving a blank slot. Uses
@@ -1286,6 +1407,8 @@ pub fn buildWebFrameXaml(
 pub fn errorWireMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.InvalidUsage => "ERR|usage: SET_TAB_SLOT|<tab>|<edge>|<size>|<b64_xaml|clear>\n",
+        error.InvalidFocusUsage => "ERR|usage: FOCUS_TAB_WEB|<tab>|<right|bottom|terminal>\n",
+        error.InvalidFocusTarget => "ERR|invalid_focus_target\n",
         error.InvalidImageUsage => "ERR|usage: SET_TAB_IMAGE|<tab>|<edge>|<size>|<path_b64|clear>[|<caption_b64>]\n",
         error.InvalidEdge => "ERR|invalid_edge\n",
         error.InvalidSize => "ERR|invalid_size\n",
@@ -1576,8 +1699,19 @@ pub const SlotChrome = struct {
     /// Extent (DIP) chosen by dragging the splitter. Kept across previews and
     /// clears so the next preview opens at the size the user picked.
     user_extent: ?f64 = null,
+    /// The WebView2 shown on this edge (web previews only).
+    web: ?*com.IUIElement = null,
+    /// The WebView2 had keyboard focus last (GotFocus without a LostFocus).
+    web_focused: bool = false,
+
+    fn releaseWeb(self: *SlotChrome) void {
+        if (self.web) |w| w.release();
+        self.web = null;
+        self.web_focused = false;
+    }
 
     fn deinit(self: *SlotChrome) void {
+        self.releaseWeb();
         if (self.splitter_panel) |p| p.release();
         if (self.close_panel) |p| p.release();
         if (self.splitter) |s| _ = s.release();
@@ -1592,6 +1726,17 @@ pub const SlotChrome = struct {
 
 const ChromePointerDelegate = gen.PointerEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
 const ChromeTappedDelegate = gen.TappedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
+const ChromeRoutedDelegate = gen.RoutedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
+
+fn onWebGotFocus(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    chrome.web_focused = true;
+    log.info("tab_slot: web preview edge={s} got keyboard focus", .{chrome.edge.name()});
+}
+
+fn onWebLostFocus(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    chrome.web_focused = false;
+    log.info("tab_slot: web preview edge={s} lost keyboard focus", .{chrome.edge.name()});
+}
 
 fn makeBrush(color: gen.Color) ?*gen.ISolidColorBrush {
     const class = winrt.hstring("Microsoft.UI.Xaml.Media.SolidColorBrush") catch return null;
@@ -1946,6 +2091,8 @@ pub const SurfaceSlots = struct {
         }
 
         self.ensureChrome(alloc, xaml_reader, edge);
+        // Whatever was shown before is replaced below.
+        self.chromeFor(edge).releaseWeb();
         // A size the user picked by dragging the splitter wins over the
         // requested size, and may use up to USER_MAX_RATIO of the window.
         const user_extent = self.chromeFor(edge).user_extent;
@@ -1976,6 +2123,7 @@ pub const SurfaceSlots = struct {
                 try self.attachVisual(slot_insp, built.root, built.stack_fe, edge, eff_size, ratio, true, avail_w_dip, avail_h_dip);
             },
             .web => |web| {
+                pinWebViewUserDataFolder();
                 const frame_xaml = try buildWebFrameXaml(alloc, edge, web.url_utf8, web.caption_utf8);
                 defer alloc.free(frame_xaml);
                 const loaded = try loadTrustedXaml(alloc, xaml_reader, frame_xaml);
@@ -1984,6 +2132,7 @@ pub const SurfaceSlots = struct {
                 const ratio = if (user_extent != null) USER_MAX_RATIO else MAX_IMAGE_RATIO;
                 const web_size = resolveWebSlotSize(eff_size, edge, avail_w_dip, avail_h_dip, ratio);
                 try self.attachVisual(slot_insp, loaded, null, edge, web_size, ratio, true, avail_w_dip, avail_h_dip);
+                self.trackWebView(loaded, edge);
             },
         }
     }
@@ -2066,11 +2215,69 @@ pub const SurfaceSlots = struct {
         } else |_| {}
     }
 
+    /// Remember the WebView2 of a web preview and follow its keyboard focus,
+    /// so window activation can hand the keyboard back to it. Failures only
+    /// cost that convenience.
+    fn trackWebView(self: *SurfaceSlots, loaded: *winrt.IInspectable, edge: Edge) void {
+        const chrome = self.chromeFor(edge);
+        const fe = loaded.queryInterface(com.IFrameworkElement) catch return;
+        defer fe.release();
+        const name = winrt.hstring("SlotWebView") catch return;
+        defer winrt.deleteHString(name);
+        const found = fe.FindName(name) catch |err| {
+            log.warn("tab_slot: SlotWebView not found: {}", .{err});
+            return;
+        };
+        defer _ = found.release();
+        const ue = found.queryInterface(com.IUIElement) catch return;
+        const got = ChromeRoutedDelegate.createWithIid(std.heap.page_allocator, chrome, &onWebGotFocus, &com.IID_RoutedEventHandler) catch {
+            ue.release();
+            return;
+        };
+        defer got.release();
+        const lost = ChromeRoutedDelegate.createWithIid(std.heap.page_allocator, chrome, &onWebLostFocus, &com.IID_RoutedEventHandler) catch {
+            ue.release();
+            return;
+        };
+        defer lost.release();
+        _ = ue.AddGotFocus(got.comPtr()) catch |err| log.warn("tab_slot: web GotFocus handler: {}", .{err});
+        _ = ue.AddLostFocus(lost.comPtr()) catch |err| log.warn("tab_slot: web LostFocus handler: {}", .{err});
+        chrome.web = ue;
+        chrome.web_focused = false;
+    }
+
+    /// Give the keyboard to the web preview on `edge`. False when there is no
+    /// web preview there or XAML refused the focus.
+    pub fn focusWeb(self: *SurfaceSlots, edge: Edge) bool {
+        const web = self.chromeFor(edge).web orelse return false;
+        const ok = web.focus(com.FocusState.Programmatic) catch false;
+        log.info("tab_slot: focus web preview edge={s} ok={}", .{ edge.name(), ok });
+        return ok;
+    }
+
+    /// The web preview that had the keyboard when the window was left, if any.
+    pub fn focusedWebEdge(self: *SurfaceSlots) ?Edge {
+        return webFocusEdge(
+            self.right_chrome.web != null,
+            self.right_chrome.web_focused,
+            self.bottom_chrome.web != null,
+            self.bottom_chrome.web_focused,
+        );
+    }
+
+    /// On window activation: put the keyboard back on the web preview that had
+    /// it. Returns false (caller focuses the terminal) otherwise.
+    pub fn refocusWebIfFocused(self: *SurfaceSlots) bool {
+        const edge = self.focusedWebEdge() orelse return false;
+        return self.focusWeb(edge);
+    }
+
     pub fn clearSlot(self: *SurfaceSlots, edge: Edge) void {
         const slot_insp = switch (edge) {
             .right => self.right_slot,
             .bottom => self.bottom_slot,
         } orelse return;
+        self.chromeFor(edge).releaseWeb();
 
         clearPanelChildren(slot_insp);
         enforceReadOnly(slot_insp);
@@ -3117,4 +3324,103 @@ test "resolveWebSlotSize: auto fills the cap per edge, pixel sizes pass through"
         n += 1;
     };
     try testing.expectEqual(edges.len * ratios.len * dims.len * dims.len, n);
+}
+
+test "resolveWebViewUserDataFolder: existing value x LOCALAPPDATA forms" {
+    const existings = [_]?[]const u8{ null, "", "  ", "D:\\custom\\wv2" };
+    const bases = [_]?[]const u8{ null, "", " ", "C:\\U\\AppData\\Local", "C:\\U\\AppData\\Local\\", "C:/U/AppData/Local/" };
+    var n: usize = 0;
+    for (existings) |existing| for (bases) |base| {
+        const got = try resolveWebViewUserDataFolder(testing.allocator, existing, base);
+        defer if (got) |g| testing.allocator.free(g);
+        const user_set = if (existing) |e| std.mem.trim(u8, e, " \t").len > 0 else false;
+        const has_base = if (base) |b| std.mem.trim(u8, b, " \t\\/").len > 0 else false;
+        if (user_set or !has_base) {
+            try testing.expect(got == null);
+        } else {
+            const g = got.?;
+            try testing.expect(std.mem.endsWith(u8, g, "\\ghostty-win\\webview2"));
+            try testing.expect(std.mem.indexOf(u8, g, "\\\\") == null); // no doubled separator
+            try testing.expect(std.mem.indexOf(u8, g, "/\\") == null);
+            try testing.expect(std.mem.startsWith(u8, g, "C:"));
+        }
+        n += 1;
+    };
+    try testing.expectEqual(existings.len * bases.len, n);
+}
+
+test "FocusTarget.parse: names, case and whitespace" {
+    const forms = [_][]const u8{ "{s}", " {s} ", "{s}\r\n" };
+    inline for (.{ FocusTarget.right, FocusTarget.bottom, FocusTarget.terminal }) |t| {
+        for (forms) |form| {
+            for ([_]bool{ false, true }) |upper| {
+                var name_buf: [16]u8 = undefined;
+                const name = if (upper) std.ascii.upperString(&name_buf, @tagName(t)) else @tagName(t);
+                const raw = try std.mem.replaceOwned(u8, testing.allocator, form, "{s}", name);
+                defer testing.allocator.free(raw);
+                try testing.expectEqual(@as(?FocusTarget, t), FocusTarget.parse(raw));
+            }
+        }
+    }
+    for ([_][]const u8{ "", " ", "left", "top", "web", "term", "right2" }) |bad| {
+        try testing.expectEqual(@as(?FocusTarget, null), FocusTarget.parse(bad));
+    }
+    try testing.expectEqual(@as(?Edge, .right), FocusTarget.right.edge());
+    try testing.expectEqual(@as(?Edge, .bottom), FocusTarget.bottom.edge());
+    try testing.expectEqual(@as(?Edge, null), FocusTarget.terminal.edge());
+}
+
+test "parseFocusRequest: tab x target x line ending, and rejections" {
+    const tabs = [_][]const u8{ "0", "3", "t_001", " 1 " };
+    const targets = [_]struct { raw: []const u8, want: FocusTarget }{
+        .{ .raw = "right", .want = .right },
+        .{ .raw = "bottom", .want = .bottom },
+        .{ .raw = "terminal", .want = .terminal },
+        .{ .raw = "Terminal", .want = .terminal },
+    };
+    const endings = [_][]const u8{ "", "\n", "\r\n" };
+    var n: usize = 0;
+    for (tabs) |tab| for (targets) |t| for (endings) |end| {
+        const req = try std.fmt.allocPrint(testing.allocator, "FOCUS_TAB_WEB|{s}|{s}{s}", .{ tab, t.raw, end });
+        defer testing.allocator.free(req);
+        const got = try parseFocusRequest(req);
+        try testing.expectEqualStrings(std.mem.trim(u8, tab, " "), got.tab_selector);
+        try testing.expectEqual(t.want, got.target);
+        n += 1;
+    };
+    try testing.expectEqual(tabs.len * targets.len * endings.len, n);
+
+    const usage = [_][]const u8{ "", "FOCUS_TAB_WEB", "FOCUS_TAB_WEB|", "FOCUS_TAB_WEB||right", "FOCUS_TAB_WEB|0", "FOCUS_TAB_WEB|0|right|x", "SET_TAB_WEB|0|right", "focus_tab_web|0|right" };
+    for (usage) |req| try testing.expectError(error.InvalidFocusUsage, parseFocusRequest(req));
+    for ([_][]const u8{ "FOCUS_TAB_WEB|0|left", "FOCUS_TAB_WEB|0|", "FOCUS_TAB_WEB|0|web" }) |req| {
+        try testing.expectError(error.InvalidFocusTarget, parseFocusRequest(req));
+    }
+    try testing.expect(std.mem.startsWith(u8, errorWireMessage(error.InvalidFocusUsage), "ERR|usage: FOCUS_TAB_WEB|"));
+    try testing.expectEqualStrings("ERR|invalid_focus_target\n", errorWireMessage(error.InvalidFocusTarget));
+}
+
+test "packFocusParam/unpackFocusParam round trip: tab id x target" {
+    const ids = [_]u64{ 0, 1, 7, 999, 123456789, std.math.maxInt(u32) };
+    var n: usize = 0;
+    for (ids) |id| {
+        inline for (.{ FocusTarget.right, FocusTarget.bottom, FocusTarget.terminal }) |t| {
+            const back = unpackFocusParam(packFocusParam(id, t));
+            try testing.expectEqual(id, back.tab_id);
+            try testing.expectEqual(t, back.target);
+            n += 1;
+        }
+    }
+    try testing.expectEqual(ids.len * 3, n);
+    // The unused fourth code never yields a web edge.
+    try testing.expectEqual(FocusTarget.terminal, unpackFocusParam(3).target);
+}
+
+test "webFocusEdge: every has-web x focused combination" {
+    var n: usize = 0;
+    for ([_]bool{ false, true }) |rw| for ([_]bool{ false, true }) |rf| for ([_]bool{ false, true }) |bw| for ([_]bool{ false, true }) |bf| {
+        const want: ?Edge = if (rw and rf) .right else if (bw and bf) .bottom else null;
+        try testing.expectEqual(want, webFocusEdge(rw, rf, bw, bf));
+        n += 1;
+    };
+    try testing.expectEqual(@as(usize, 16), n);
 }

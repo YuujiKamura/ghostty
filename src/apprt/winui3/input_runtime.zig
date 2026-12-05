@@ -52,6 +52,11 @@ fn focusCurrentTarget(self: anytype) bool {
 /// Restore focus to the appropriate keyboard target.
 /// Called on WM_SETFOCUS, pointer clicks, and any other focus-restoring event.
 pub fn ensureInputFocus(self: anytype) void {
+    // Window activation: if a web preview had the keyboard when the window
+    // was left, give it back there instead of to the terminal.
+    if (self.activeSurface()) |surface| {
+        if (surface.slots.refocusWebIfFocused()) return;
+    }
     _ = focusCurrentTarget(self);
 }
 

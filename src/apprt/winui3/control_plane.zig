@@ -160,6 +160,8 @@ pub const ControlPlane = struct {
         set_tab_accent = 5,
         drain_tab_slots = 6,
         drain_tab_labels = 7,
+        /// LPARAM = tab_slot.packFocusParam(tab_id, target).
+        focus_tab_web = 8,
     };
 
     // Capture function types for App.zig callbacks
@@ -371,6 +373,9 @@ pub const ControlPlane = struct {
         if (std.mem.startsWith(u8, req, "SET_TAB_LABEL|")) {
             return self.handleSetTabLabel(req, allocator);
         }
+        if (std.mem.startsWith(u8, req, "FOCUS_TAB_WEB|") or std.mem.eql(u8, std.mem.trimRight(u8, req, "\r\n"), "FOCUS_TAB_WEB")) {
+            return self.handleFocusTabWeb(req, allocator);
+        }
         if (std.mem.startsWith(u8, req, "SET_TAB_WEB|")) {
             return self.handleSetTabWeb(req, allocator);
         }
@@ -395,7 +400,7 @@ pub const ControlPlane = struct {
         if (std.mem.eql(u8, cmd, "CAPABILITIES")) {
             return std.fmt.allocPrint(
                 allocator,
-                "OK|{s}|CAPABILITIES|transport=polling|reads=STATE,CAPTURE_PANE,TAIL,HISTORY,WAIT_FOR,PANE_PID,CURSOR_POS,PANE_TITLE,LIST_TABS|writes=INPUT,RAW_INPUT,PASTE,SEND_KEYS,ACK_POLL|control=NEW_TAB,CLOSE_TAB,SWITCH_TAB,FOCUS,SET_TAB_ACCENT,SET_TAB_SLOT,SET_TAB_IMAGE,SET_TAB_WEB,SET_TAB_LABEL|features=input_tab_routing,tab_slots,tab_images,tab_web,tab_labels{s}\n",
+                "OK|{s}|CAPABILITIES|transport=polling|reads=STATE,CAPTURE_PANE,TAIL,HISTORY,WAIT_FOR,PANE_PID,CURSOR_POS,PANE_TITLE,LIST_TABS|writes=INPUT,RAW_INPUT,PASTE,SEND_KEYS,ACK_POLL|control=NEW_TAB,CLOSE_TAB,SWITCH_TAB,FOCUS,SET_TAB_ACCENT,SET_TAB_SLOT,SET_TAB_IMAGE,SET_TAB_WEB,FOCUS_TAB_WEB,SET_TAB_LABEL|features=input_tab_routing,tab_slots,tab_images,tab_web,tab_web_focus,tab_labels{s}\n",
                 .{ self.session_name orelse "ghostty", if (self.list_tab_ids_fn != null) ",display_tab_ids" else "" },
             ) catch "ERR|oom\n";
         }
@@ -1094,6 +1099,33 @@ pub const ControlPlane = struct {
     /// Handle `SET_TAB_WEB|<tab>|<edge>|<size>|<url_b64|clear>[|<caption_b64>]`.
     /// Validates the http/https URL on the pipe thread, then queues the update
     /// for the UI STA thread exactly like `SET_TAB_IMAGE`.
+    /// `FOCUS_TAB_WEB|<tab>|<right|bottom|terminal>`: hand the keyboard to a
+    /// web preview (or back to the terminal) on the UI thread.
+    fn handleFocusTabWeb(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
+        const parsed = tab_slot.parseFocusRequest(req) catch |err| {
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
+        const tab_id: u64 = self.resolveTabId(parsed.tab_selector, allocator) catch |err| {
+            const msg: []const u8 = switch (err) {
+                error.InvalidTabId => "ERR|invalid_tab_id\n",
+                error.InvalidTabIndex => "ERR|invalid_tab_index\n",
+                error.TabIdsUnavailable => "ERR|tab_ids_unavailable\n",
+                error.NotInitialized => "ERR|not_initialized\n",
+                error.TabNotFound => "ERR|tab_not_found\n",
+                error.OutOfMemory => "ERR|oom\n",
+            };
+            return allocator.dupe(u8, msg) catch return "ERR|oom\n";
+        };
+        _ = postMessageWarn(
+            self.hwnd,
+            os.WM_APP_CONTROL_ACTION,
+            @intFromEnum(Action.focus_tab_web),
+            @bitCast(tab_slot.packFocusParam(tab_id, parsed.target)),
+            "WM_APP_CONTROL_ACTION",
+        );
+        return std.fmt.allocPrint(allocator, "OK|tab_id=t_{d:0>3}|focus={s}\n", .{ tab_id, @tagName(parsed.target) }) catch "ERR|oom\n";
+    }
+
     fn handleSetTabWeb(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
         var parsed = tab_slot.parseWebRequest(self.allocator, req) catch |err| {
             return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
