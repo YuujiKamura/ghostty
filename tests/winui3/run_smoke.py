@@ -9,7 +9,7 @@ Why it exists: run-all-tests.ps1 needs pwsh, and pwsh cannot start while the
 AMSI provider (Defender) is wedged. This runner uses only the Python standard
 library (ctypes) so the same checks still run in that state.
 
-Usage: python tests/winui3/run_smoke.py [--exe PATH] [--only NAME,NAME]
+Usage: python tests/winui3/run_smoke.py [--exe PATH] [--deckpilot PATH] [--only NAME,NAME]
                                         [--keep-open] [--foreground]
 
 By default everything runs in the background: the Ghostty window is shown
@@ -508,7 +508,7 @@ class Suite:
         self.hwnd = None
         self.session = None
         self.pipe = None
-        self.deckpilot = shutil.which("deckpilot")
+        self.deckpilot = args.deckpilot or shutil.which("deckpilot")
         self.fixtures = Path(tempfile.mkdtemp(prefix="ghostty-smoke-"))
         self.web = None  # local http server for SET_TAB_WEB pages (started on demand)
 
@@ -1104,6 +1104,15 @@ class Suite:
         import socket
         import threading
 
+        if not self.deckpilot:
+            raise TestFailure("Deckpilot is required for CDP smoke; pass --deckpilot PATH")
+        help_result = subprocess.run([self.deckpilot, "help"], capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=10)
+        if help_result.returncode != 0:
+            raise TestFailure(f"Deckpilot help failed ({self.deckpilot}): {help_result.stderr.strip()}")
+        if not any(line.split()[:1] == ["web"] for line in help_result.stdout.splitlines()):
+            raise TestFailure(f"Deckpilot lacks the web command ({self.deckpilot}); pass --deckpilot PATH to a CDP-capable build")
+
         class OtherOriginServer(http.server.ThreadingHTTPServer):
             address_family = socket.AF_INET6
 
@@ -1120,7 +1129,7 @@ class Suite:
 
         self.ensure_session()
         _, active = list_tabs(self.pipe)
-        prefix = [self.deckpilot, "web", self.session, "--tab", str(active), "--edge", "right"]
+        prefix = [self.deckpilot, "web", self.pipe, "--tab", str(active), "--edge", "right"]
 
         def web(*args):
             return subprocess.run([*prefix, *args], capture_output=True, text=True,
@@ -1130,11 +1139,32 @@ class Suite:
             response = cp_request(self.pipe, f"SET_TAB_WEB|{active}|right|auto|{b64(url)}").strip()
             check(response.startswith("OK|"), f"show CDP fixture: {response}")
 
-        def shot(path):
-            output = web("shot", str(path))
-            if output.returncode == 0:
-                return float(output.stdout.split()[0])
-            return None
+        def shot(path, expected, seconds, description):
+            last_observation = "no screenshot attempted"
+
+            def matches():
+                nonlocal last_observation
+                output = web("shot", str(path))
+                if output.returncode != 0:
+                    last_observation = output.stderr.strip() or f"Deckpilot exited {output.returncode}"
+                    if last_observation in {
+                        "server: cdp_webview_not_found",
+                        "server: cdp_webview_not_ready",
+                        "server: cdp_origin_not_allowed",
+                    }:
+                        return False
+                    raise TestFailure(f"CDP screenshot failed: {last_observation}")
+                width = float(output.stdout.split()[0])
+                samples = png_samples(path, width, [starts_at, ends_at])
+                last_observation = f"sampled {samples}, expected {expected}"
+                return samples == expected
+
+            try:
+                wait_for(matches, seconds, description)
+            except TestFailure as err:
+                if str(err).startswith("timed out"):
+                    raise TestFailure(f"{err}; last observation: {last_observation}") from err
+                raise
 
         starts_at, ends_at = (44, 44), (144, 104)
         shape, background = (255, 0, 187), (32, 40, 48)
@@ -1143,19 +1173,11 @@ class Suite:
             first = self.fixtures / "cdp-before.png"
             second = self.fixtures / "cdp-after.png"
 
-            def initial_shot():
-                width = shot(first)
-                return width and png_samples(first, width, [starts_at, ends_at]) == [shape, background]
-
-            wait_for(initial_shot, 20, "CDP screenshot shows shape at its initial position")
+            shot(first, [shape, background], 20, "CDP screenshot shows shape at its initial position")
             drag = web("drag", "44", "44", "144", "104", "--steps", "5")
             check(drag.returncode == 0, f"CDP drag: {drag.stderr.strip()}")
 
-            def moved_shot():
-                width = shot(second)
-                return width and png_samples(second, width, [starts_at, ends_at]) == [background, shape]
-
-            wait_for(moved_shot, 10, "CDP screenshot shows shape after drag")
+            shot(second, [background, shape], 10, "CDP screenshot shows shape after drag")
             denied = web("cdp", "Runtime.evaluate", "{}")
             check(denied.returncode != 0 and "cdp_method_not_allowed" in denied.stderr, "CDP method denied")
             (self.fixtures / "denied.html").write_text(
@@ -1288,6 +1310,7 @@ class Suite:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--exe")
+    ap.add_argument("--deckpilot", help="path to the Deckpilot executable (default: resolve from PATH)")
     ap.add_argument("--only", help="comma-separated test names or prefixes")
     ap.add_argument("--keep-open", action="store_true", help="leave Ghostty running for visual review")
     ap.add_argument("--foreground", action="store_true",

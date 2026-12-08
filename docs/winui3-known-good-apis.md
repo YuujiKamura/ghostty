@@ -143,3 +143,8 @@ positions. It passes with the test window off screen and display scaling at
 150%. See [the smoke test](../tests/winui3/run_smoke.py),
 [CoreWebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2),
 and the [DevTools Input domain](https://chromedevtools.github.io/devtools-protocol/tot/Input/).
+
+If the installed Deckpilot predates the `web` command, run the smoke suite
+with `--deckpilot PATH` pointing to a CDP-capable build. The CDP test checks
+that command before opening the fixture and reports the selected executable
+when the command is unavailable.
