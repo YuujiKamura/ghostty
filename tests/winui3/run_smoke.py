@@ -488,7 +488,7 @@ class Suite:
 
         def probe():
             try:
-                out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, timeout=10).stdout
+                out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
                 for s in json.loads(out or "[]"):
                     if s.get("pid") == self.proc.pid and s.get("name"):
                         return s["name"]
@@ -844,7 +844,7 @@ class Suite:
         try:
             def probe():
                 try:
-                    out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, timeout=10).stdout
+                    out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
                     return next((s["name"] for s in json.loads(out or "[]") if s.get("pid") == proc.pid and s.get("name")), None)
                 except (subprocess.SubprocessError, json.JSONDecodeError):
                     return None
