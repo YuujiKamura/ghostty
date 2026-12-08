@@ -1,6 +1,8 @@
 const std = @import("std");
 const os = @import("os.zig");
 const tab_slot = @import("tab_slot.zig");
+const web_cdp = @import("web_cdp.zig");
+const web_cdp_winrt = @import("web_cdp_winrt.zig");
 const D3D11RenderPass = @import("../../renderer/d3d11/RenderPass.zig");
 
 const zcp = @import("zig-control-plane");
@@ -162,6 +164,7 @@ pub const ControlPlane = struct {
         drain_tab_labels = 7,
         /// LPARAM = tab_slot.packFocusParam(tab_id, target).
         focus_tab_web = 8,
+        web_cdp = 9,
     };
 
     // Capture function types for App.zig callbacks
@@ -198,6 +201,9 @@ pub const ControlPlane = struct {
     pending_ime_injects_lock: std.Thread.Mutex = .{},
     pending_ime_injects: std.ArrayListUnmanaged([]u8) = .{},
     pending_slot_updates: tab_slot.PendingQueue = .{},
+    web_cdp_jobs: web_cdp.Table = .{},
+    // The UI STA owns these operation references.
+    web_cdp_operations: [web_cdp.limit]?web_cdp_winrt.Operation = @splat(null),
     pending_label_updates: tab_slot.PendingLabelQueue = .{},
     callback_ctx: ?*anyopaque = null,
 
@@ -379,6 +385,11 @@ pub const ControlPlane = struct {
         if (std.mem.startsWith(u8, req, "SET_TAB_WEB|")) {
             return self.handleSetTabWeb(req, allocator);
         }
+        const cdp_request = std.mem.trimRight(u8, req, "\r\n");
+        var cdp_fields = std.mem.splitScalar(u8, cdp_request, '|');
+        const cdp_command = cdp_fields.next().?;
+        if (std.mem.eql(u8, cdp_command, "WEB_CDP")) return self.handleWebCDP(cdp_request, allocator);
+        if (std.mem.eql(u8, cdp_command, "WEB_CDP_RESULT")) return self.handleWebCDPResult(cdp_fields.rest(), allocator);
         if (self.cp) |*cp| {
             return self.handleRequestWith(request, allocator, cp, cpBackend);
         }
@@ -400,7 +411,7 @@ pub const ControlPlane = struct {
         if (std.mem.eql(u8, cmd, "CAPABILITIES")) {
             return std.fmt.allocPrint(
                 allocator,
-                "OK|{s}|CAPABILITIES|transport=polling|reads=STATE,CAPTURE_PANE,TAIL,HISTORY,WAIT_FOR,PANE_PID,CURSOR_POS,PANE_TITLE,LIST_TABS|writes=INPUT,RAW_INPUT,PASTE,SEND_KEYS,ACK_POLL|control=NEW_TAB,CLOSE_TAB,SWITCH_TAB,FOCUS,SET_TAB_ACCENT,SET_TAB_SLOT,SET_TAB_IMAGE,SET_TAB_WEB,FOCUS_TAB_WEB,SET_TAB_LABEL|features=input_tab_routing,tab_slots,tab_images,tab_web,tab_web_focus,tab_labels{s}\n",
+                "OK|{s}|CAPABILITIES|transport=polling|reads=STATE,CAPTURE_PANE,TAIL,HISTORY,WAIT_FOR,PANE_PID,CURSOR_POS,PANE_TITLE,LIST_TABS|writes=INPUT,RAW_INPUT,PASTE,SEND_KEYS,ACK_POLL|control=NEW_TAB,CLOSE_TAB,SWITCH_TAB,FOCUS,SET_TAB_ACCENT,SET_TAB_SLOT,SET_TAB_IMAGE,SET_TAB_WEB,FOCUS_TAB_WEB,SET_TAB_LABEL,WEB_CDP,WEB_CDP_RESULT|features=input_tab_routing,tab_slots,tab_images,tab_web,tab_web_focus,tab_labels,tab_web_cdp{s}\n",
                 .{ self.session_name orelse "ghostty", if (self.list_tab_ids_fn != null) ",display_tab_ids" else "" },
             ) catch "ERR|oom\n";
         }
@@ -500,6 +511,10 @@ pub const ControlPlane = struct {
 
         self.clearPendingInputs();
         self.pending_slot_updates.clear(self.allocator);
+        for (self.web_cdp_operations) |slot| {
+            if (slot) |operation| operation.release(true);
+        }
+        self.web_cdp_jobs.clear(self.allocator);
         self.pending_label_updates.clear(self.allocator);
         self.clearResponseCache();
         if (self.session_name) |sn| {
@@ -1124,6 +1139,98 @@ pub const ControlPlane = struct {
             "WM_APP_CONTROL_ACTION",
         );
         return std.fmt.allocPrint(allocator, "OK|tab_id=t_{d:0>3}|focus={s}\n", .{ tab_id, @tagName(parsed.target) }) catch "ERR|oom\n";
+    }
+
+    fn handleWebCDP(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
+        const parsed = web_cdp.parse(self.allocator, req) catch |err| {
+            log.info("WEB_CDP method=unavailable tab=unresolved origin=unresolved job=none err={s}", .{@errorName(err)});
+            return cdpError(allocator, @errorName(err));
+        };
+        const tab = self.resolveTabId(parsed.tab, allocator) catch |err| {
+            self.allocator.free(parsed.params);
+            log.info("WEB_CDP method={s} tab=unresolved origin=unresolved job=none err={s}", .{ @tagName(parsed.method), @errorName(err) });
+            return cdpError(allocator, @errorName(err));
+        };
+        const id = self.web_cdp_jobs.submit(self.allocator, std.time.milliTimestamp(), tab, parsed) catch |err| {
+            self.allocator.free(parsed.params);
+            log.info("WEB_CDP method={s} tab={d} origin=unresolved job=none err={s}", .{ @tagName(parsed.method), tab, @errorName(err) });
+            return cdpError(allocator, @errorName(err));
+        };
+        const response = std.fmt.allocPrint(allocator, "OK|job={d}\n", .{id}) catch {
+            self.web_cdp_jobs.discard(self.allocator, id);
+            log.info("WEB_CDP method={s} tab={d} origin=unresolved job={d} err=oom", .{ @tagName(parsed.method), tab, id });
+            return cdpError(allocator, "oom");
+        };
+        if (!postMessageWarn(self.hwnd, os.WM_APP_CONTROL_ACTION, @intFromEnum(Action.web_cdp), @bitCast(id), "WM_APP_CONTROL_ACTION")) {
+            allocator.free(response);
+            self.web_cdp_jobs.discard(self.allocator, id);
+            log.info("WEB_CDP method={s} tab={d} origin=unresolved job={d} err=cdp_queue_failed", .{ @tagName(parsed.method), tab, id });
+            return cdpError(allocator, "cdp_queue_failed");
+        }
+        log.info("WEB_CDP method={s} tab={d} origin=unresolved job={d} ok=queued", .{ @tagName(parsed.method), tab, id });
+        return response;
+    }
+
+    fn cdpError(allocator: Allocator, reason: []const u8) []const u8 {
+        return std.fmt.allocPrint(allocator, "ERR|{s}\n", .{reason}) catch "ERR|oom\n";
+    }
+
+    fn handleWebCDPResult(self: *ControlPlane, job: []const u8, allocator: Allocator) []const u8 {
+        if (job.len == 0) return cdpError(allocator, "cdp_invalid_job");
+        for (job) |byte| {
+            if (!std.ascii.isDigit(byte)) return cdpError(allocator, "cdp_invalid_job");
+        }
+        const id = std.fmt.parseInt(usize, job, 10) catch return cdpError(allocator, "cdp_invalid_job");
+        switch (self.web_cdp_jobs.poll(self.allocator, id, std.time.milliTimestamp())) {
+            .missing => return cdpError(allocator, "cdp_job_not_found"),
+            .pending => return allocator.dupe(u8, "PENDING\n") catch return "ERR|oom\n",
+            .done => |result| switch (result) {
+                .err => |reason| return cdpError(allocator, reason),
+                .hresult => |hr| return std.fmt.allocPrint(allocator, "ERR|cdp_hresult_0x{x:0>8}\n", .{@as(u32, @bitCast(hr))}) catch "ERR|oom\n",
+                .ok => |json| {
+                    defer self.allocator.free(json);
+                    const encoder = std.base64.standard.Encoder;
+                    const response = allocator.alloc(u8, 4 + encoder.calcSize(json.len)) catch return cdpError(allocator, "oom");
+                    @memcpy(response[0..3], "OK|");
+                    _ = encoder.encode(response[3 .. response.len - 1], json);
+                    response[response.len - 1] = '\n';
+                    return response;
+                },
+            },
+        }
+    }
+
+    pub fn finishWebCDP(self: *ControlPlane, id: usize, work: web_cdp.Work, host: []const u8, result: web_cdp.Result) void {
+        web_cdp.audit(work.tab, work.method, id, host, result);
+        self.web_cdp_jobs.finish(self.allocator, id, std.time.milliTimestamp(), result);
+    }
+
+    pub fn startWebCDP(self: *ControlPlane, id: usize, work: web_cdp.Work, view: *web_cdp_winrt.IWebView2) void {
+        const slot = for (&self.web_cdp_operations) |*entry| {
+            if (entry.* == null) break entry;
+        } else {
+            self.finishWebCDP(id, work, "unresolved", .{ .err = "cdp_jobs_full" });
+            return;
+        };
+        var host: []const u8 = "unresolved";
+        switch (web_cdp_winrt.start(view, self.allocator, id, work, &host)) {
+            .active => |operation| slot.* = operation,
+            .failed => |result| self.finishWebCDP(id, work, host, result),
+        }
+    }
+
+    pub fn pollWebCDP(self: *ControlPlane) void {
+        const now = std.time.milliTimestamp();
+        for (&self.web_cdp_operations) |*slot| {
+            const operation = slot.* orelse continue;
+            const expired = now >= operation.deadline;
+            const result: web_cdp.Result = if (expired) .{ .err = "cdp_expired" } else operation.poll(self.allocator) orelse continue;
+            slot.* = null;
+            web_cdp.audit(operation.tab, operation.method, operation.id, operation.host, result);
+            self.web_cdp_jobs.finish(self.allocator, operation.id, now, result);
+            operation.release(expired);
+        }
+        self.web_cdp_jobs.sweep(self.allocator, now);
     }
 
     fn handleSetTabWeb(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {

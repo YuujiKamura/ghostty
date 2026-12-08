@@ -128,3 +128,18 @@ Every entry here should stay evidence-backed and repo-specific.
 ### Do not assume
 
 - that UIA `is_offscreen` means the control is not rendered
+
+## WebView2 DevTools Protocol in a background window
+
+`IWebView2.CoreWebView2` exposes the live browser for a XAML preview.
+Resolve it and read `CoreWebView2.Source` on the UI STA before calling
+`CallDevToolsProtocolMethodAsync`. The operation returns an HSTRING once
+`IAsyncInfo.Status` is completed. The heartbeat checks its status without
+waiting for the operation on the UI thread.
+
+`tabslot-web-cdp` exercises a drag in CSS pixels against a local page and
+uses the screenshot-to-viewport width ratio to sample the PNG at the same
+positions. It passes with the test window off screen and display scaling at
+150%. See [the smoke test](../tests/winui3/run_smoke.py),
+[CoreWebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2),
+and the [DevTools Input domain](https://chromedevtools.github.io/devtools-protocol/tot/Input/).

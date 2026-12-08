@@ -393,6 +393,28 @@ WEB_KEYS_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>keys<
 <body style="margin:0;background:#202830"><textarea id="ta" aria-label="keys box" autofocus
 style="display:block;width:95%;height:200px;font:20px monospace"></textarea></body></html>"""
 
+WEB_CDP_HTML = """<!doctype html><meta charset="utf-8"><title>drag fixture</title>
+<style>
+body { margin: 0; background: #202830 }
+#shape { position: absolute; left: 24px; top: 24px; width: 40px; height: 40px;
+         background: #ff00bb; touch-action: none }
+</style>
+<div id="shape"></div>
+<script>
+const shape = document.getElementById("shape");
+let offset;
+shape.onpointerdown = e => {
+    offset = [e.offsetX, e.offsetY];
+};
+document.onpointermove = e => {
+    if (!offset || !(e.buttons & 1)) return;
+    shape.style.left = (e.clientX - offset[0]) + "px";
+    shape.style.top = (e.clientY - offset[1]) + "px";
+};
+document.onpointerup = document.onpointercancel = () => { offset = null; };
+</script>
+"""
+
 WEB_SLIDE_RGBS = [(0x20, 0x50, 0xC0), (0x20, 0xC0, 0x50), (0xC0, 0x50, 0x20)]
 WEB_FIXTURE_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;padding:0}
@@ -424,6 +446,55 @@ def write_png(path: Path, w: int, h: int, rgb: tuple[int, int, int]) -> None:
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
     path.write_bytes(png)
+
+
+def png_samples(path: Path, css_width: float, coordinates: list[tuple[int, int]]) -> list[tuple[int, ...]]:
+    """Read RGB samples from Chromium's 8-bit RGB/RGBA screenshot PNG."""
+    png = path.read_bytes()
+    check(png.startswith(b"\x89PNG\r\n\x1a\n"), "screenshot is PNG")
+    width, height, depth, color, _, _, interlace = struct.unpack_from(">IIBBBBB", png, 16)
+    check(depth == 8 and color in (2, 6) and interlace == 0, "supported screenshot PNG format")
+    channels = 3 if color == 2 else 4
+    scale = width / css_width
+    pixels = [(int(x * scale), int(y * scale)) for x, y in coordinates]
+    check(all(0 <= x < width and 0 <= y < height for x, y in pixels), "samples within screenshot")
+    data = bytearray()
+    offset = 8
+    while offset + 12 <= len(png):
+        size, tag = struct.unpack_from(">I4s", png, offset)
+        if tag == b"IDAT":
+            data.extend(png[offset + 8:offset + 8 + size])
+        offset += size + 12
+    raw = zlib.decompress(data)
+    stride = width * channels
+    previous = bytearray(stride)
+    wanted_rows = {y for _, y in pixels}
+    rows = {}
+    for y in range(max(p[1] for p in pixels) + 1):
+        offset = y * (stride + 1)
+        mode = raw[offset]
+        row = bytearray(raw[offset + 1:offset + 1 + stride])
+        if mode > 4:
+            raise TestFailure(f"unsupported PNG row filter {mode}")
+        if mode:
+            for i in range(stride):
+                a = row[i - channels] if i >= channels else 0
+                b = previous[i]
+                c = previous[i - channels] if i >= channels else 0
+                if mode == 1:
+                    predictor = a
+                elif mode == 2:
+                    predictor = b
+                elif mode == 3:
+                    predictor = (a + b) // 2
+                else:
+                    pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                    predictor = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                row[i] = (row[i] + predictor) & 255
+        if y in wanted_rows:
+            rows[y] = row
+        previous = row
+    return [tuple(rows[y][x * channels:x * channels + 3]) for x, y in pixels]
 
 
 # ------------------------------------------------------------------ suite
@@ -488,7 +559,7 @@ class Suite:
 
         def probe():
             try:
-                out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, timeout=10).stdout
+                out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
                 for s in json.loads(out or "[]"):
                     if s.get("pid") == self.proc.pid and s.get("name"):
                         return s["name"]
@@ -803,6 +874,7 @@ class Suite:
 
             (self.fixtures / "web.html").write_text(WEB_FIXTURE_HTML, "utf-8")
             (self.fixtures / "keys.html").write_text(WEB_KEYS_HTML, "utf-8")
+            (self.fixtures / "drag.html").write_text(WEB_CDP_HTML, "utf-8")
             handler = functools.partial(_QuietHandler, directory=str(self.fixtures))
             self.web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
             threading.Thread(target=self.web.serve_forever, daemon=True).start()
@@ -844,7 +916,7 @@ class Suite:
         try:
             def probe():
                 try:
-                    out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, timeout=10).stdout
+                    out = subprocess.run([self.deckpilot, "list", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
                     return next((s["name"] for s in json.loads(out or "[]") if s.get("pid") == proc.pid and s.get("name")), None)
                 except (subprocess.SubprocessError, json.JSONDecodeError):
                     return None
@@ -1027,6 +1099,81 @@ class Suite:
             check(clr.startswith("OK|") and "kind=clear" in clr, f"{edge}: clear -> {clr}")
         check(self.alive(), "process alive after web interaction")
 
+    def t_tab_web_cdp(self):
+        import functools
+        import socket
+        import threading
+
+        class OtherOriginServer(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        other_page_loaded = threading.Event()
+
+        class OtherOriginHandler(_QuietHandler):
+            def do_GET(self):
+                if self.path == "/ready":
+                    other_page_loaded.set()
+                    self.send_response(204)
+                    self.end_headers()
+                else:
+                    super().do_GET()
+
+        self.ensure_session()
+        _, active = list_tabs(self.pipe)
+        prefix = [self.deckpilot, "web", self.session, "--tab", str(active), "--edge", "right"]
+
+        def web(*args):
+            return subprocess.run([*prefix, *args], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=30)
+
+        def show(url):
+            response = cp_request(self.pipe, f"SET_TAB_WEB|{active}|right|auto|{b64(url)}").strip()
+            check(response.startswith("OK|"), f"show CDP fixture: {response}")
+
+        def shot(path):
+            output = web("shot", str(path))
+            if output.returncode == 0:
+                return float(output.stdout.split()[0])
+            return None
+
+        starts_at, ends_at = (44, 44), (144, 104)
+        shape, background = (255, 0, 187), (32, 40, 48)
+        try:
+            show(self._web_url("drag.html"))
+            first = self.fixtures / "cdp-before.png"
+            second = self.fixtures / "cdp-after.png"
+
+            def initial_shot():
+                width = shot(first)
+                return width and png_samples(first, width, [starts_at, ends_at]) == [shape, background]
+
+            wait_for(initial_shot, 20, "CDP screenshot shows shape at its initial position")
+            drag = web("drag", "44", "44", "144", "104", "--steps", "5")
+            check(drag.returncode == 0, f"CDP drag: {drag.stderr.strip()}")
+
+            def moved_shot():
+                width = shot(second)
+                return width and png_samples(second, width, [starts_at, ends_at]) == [background, shape]
+
+            wait_for(moved_shot, 10, "CDP screenshot shows shape after drag")
+            denied = web("cdp", "Runtime.evaluate", "{}")
+            check(denied.returncode != 0 and "cdp_method_not_allowed" in denied.stderr, "CDP method denied")
+            (self.fixtures / "denied.html").write_text(
+                '<!doctype html><script>fetch("/ready")</script>', "utf-8",
+            )
+            handler = functools.partial(OtherOriginHandler, directory=str(self.fixtures))
+            with OtherOriginServer(("::1", 0), handler) as other_origin:
+                threading.Thread(target=other_origin.serve_forever, daemon=True).start()
+                try:
+                    show(f"http://[::1]:{other_origin.server_address[1]}/denied.html")
+                    check(other_page_loaded.wait(15), "denied origin page rendered")
+                    denied = web("cdp", "Page.getLayoutMetrics", "{}")
+                    check(denied.returncode != 0 and "cdp_origin_not_allowed" in denied.stderr, "CDP origin denied")
+                finally:
+                    other_origin.shutdown()
+        finally:
+            cp_request(self.pipe, f"SET_TAB_WEB|{active}|right|0|clear")
+
     def _grip(self, edge: str):
         return wait_for(lambda: find_grip(self.hwnd, edge), 4, f"{edge} splitter grip on screen")
 
@@ -1106,10 +1253,13 @@ class Suite:
             self.run("tabslot-image-errors", self.t_tab_image_errors, attempts=1)
             self.run("tabslot-xaml", self.t_tab_slot_xaml, attempts=1)
             self.run("tabslot-label-accent", self.t_tab_label_accent, attempts=1)
+            # The matrix immediately clears views that may still be starting.
+            # Verify rendered pages before exercising that teardown path.
+            self.run("tabslot-web-interact", self.t_tab_web_interact, attempts=1)
+            self.run("tabslot-web-cdp", self.t_tab_web_cdp, attempts=1)
+            self.run("tabslot-web-keys", self.t_tab_web_keys, attempts=1)
             self.run("tabslot-web-matrix", self.t_tab_web_matrix, attempts=1)
             self.run("tabslot-web-errors", self.t_tab_web_errors, attempts=1)
-            self.run("tabslot-web-interact", self.t_tab_web_interact, attempts=1)
-            self.run("tabslot-web-keys", self.t_tab_web_keys, attempts=1)
             self.run("tabslot-web-no-runtime", self.t_tab_web_no_runtime, attempts=1)
             self.run("tabslot-chrome-matrix", self.t_slot_chrome_matrix, attempts=1, foreground=True)
             self.run("tabslot-capture-preview", self.t_capture_preview, attempts=1)

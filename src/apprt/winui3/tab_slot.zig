@@ -1701,10 +1701,13 @@ pub const SlotChrome = struct {
     user_extent: ?f64 = null,
     /// The WebView2 shown on this edge (web previews only).
     web: ?*com.IUIElement = null,
+    web_cdp_view: ?*@import("web_cdp_winrt.zig").IWebView2 = null,
     /// The WebView2 had keyboard focus last (GotFocus without a LostFocus).
     web_focused: bool = false,
 
     fn releaseWeb(self: *SlotChrome) void {
+        if (self.web_cdp_view) |view| view.release();
+        self.web_cdp_view = null;
         if (self.web) |w| w.release();
         self.web = null;
         self.web_focused = false;
@@ -2229,6 +2232,7 @@ pub const SurfaceSlots = struct {
             return;
         };
         defer _ = found.release();
+        chrome.web_cdp_view = found.queryInterface(@import("web_cdp_winrt.zig").IWebView2) catch null;
         const ue = found.queryInterface(com.IUIElement) catch return;
         const got = ChromeRoutedDelegate.createWithIid(std.heap.page_allocator, chrome, &onWebGotFocus, &com.IID_RoutedEventHandler) catch {
             ue.release();
@@ -2244,6 +2248,13 @@ pub const SurfaceSlots = struct {
         _ = ue.AddLostFocus(lost.comPtr()) catch |err| log.warn("tab_slot: web LostFocus handler: {}", .{err});
         chrome.web = ue;
         chrome.web_focused = false;
+    }
+
+    pub fn webCDPView(self: *SurfaceSlots, edge: @import("web_cdp.zig").Edge) ?*@import("web_cdp_winrt.zig").IWebView2 {
+        return self.chromeFor(switch (edge) {
+            .right => .right,
+            .bottom => .bottom,
+        }).web_cdp_view;
     }
 
     /// Give the keyboard to the web preview on `edge`. False when there is no

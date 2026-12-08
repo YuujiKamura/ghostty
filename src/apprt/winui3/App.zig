@@ -238,6 +238,8 @@ pub const SplitMode = split_view.Mode;
 test {
     _ = split_view;
     _ = tab_slot;
+    _ = @import("web_cdp.zig");
+    _ = control_plane_mod;
     _ = session_restore;
     _ = tabview_runtime;
 }
@@ -3883,6 +3885,20 @@ pub fn handleWndProcMessage(self: *App, hwnd: os.HWND, msg: os.UINT, wparam: os.
                 .focus_tab_web => {
                     self.focusTabWeb(tab_slot.unpackFocusParam(param));
                 },
+                .web_cdp => {
+                    const cp = self.control_plane orelse return 0;
+                    const work = cp.web_cdp_jobs.take(cp.allocator, param, std.time.milliTimestamp()) orelse return 0;
+                    defer cp.allocator.free(work.params);
+                    const surface = self.findSurfaceByTabId(work.tab) orelse {
+                        cp.finishWebCDP(param, work, "unresolved", .{ .err = "tab_not_found" });
+                        return 0;
+                    };
+                    const view = surface.slots.webCDPView(work.edge) orelse {
+                        cp.finishWebCDP(param, work, "unresolved", .{ .err = "cdp_webview_not_found" });
+                        return 0;
+                    };
+                    cp.startWebCDP(param, work, view);
+                },
             }
             return 0;
         },
@@ -3901,6 +3917,7 @@ fn handleTimer(self: *App, hwnd: os.HWND, wparam: os.WPARAM) os.LRESULT {
             return 0;
         },
         HEARTBEAT_TIMER_ID => {
+            if (self.control_plane) |cp| cp.pollWebCDP();
             // UI-thread heartbeat: we're alive — stamp timestamp and clear
             // the stall-reported latch so a future re-stall can re-fire.
             const ts = std.time.nanoTimestamp();
