@@ -838,23 +838,10 @@ function Find-GhosttyUIAElement {
         [int]$TimeoutMs = $script:DEFAULT_TIMEOUT_MS
     )
 
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $pidCond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $ProcessId)
-
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     while ([DateTime]::UtcNow -lt $deadline) {
-        # Fast path: direct child of RootElement (works for traditional windows)
-        $elem = $root.FindFirst(
-            [System.Windows.Automation.TreeScope]::Children, $pidCond)
-        if ($elem -ne $null) {
-            Write-Host "  UIA: Found element via RootElement.Children for PID $ProcessId" -ForegroundColor DarkGray
-            return $elem
-        }
-
-        # Fallback: XAML Islands apps nest UIA elements under a SiteBridge child HWND,
-        # so RootElement.Children won't find them. Use Win32 to locate the top-level
-        # HWND and build the AutomationElement from its handle instead.
+        # A process can expose multiple desktop UIA elements, including flyouts.
+        # Anchor descendant searches to the GhosttyWindow that hosts the island.
         $hwnd = [Win32]::FindWindowByPid([uint32]$ProcessId)
         if ($hwnd -ne [IntPtr]::Zero) {
             try {

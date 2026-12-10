@@ -30,8 +30,11 @@ if ($elem -eq $null -and $Hwnd -ne [IntPtr]::Zero) {
     }
 }
 
-# Ensure window starts in Normal state
+# A new window can inherit a maximized window's near-screen-sized rectangle.
+# Give the resize test room for its positive deltas on the primary monitor.
 [Win32]::ShowWindow($Hwnd, [Win32]::SW_RESTORE) | Out-Null
+Test-Assert -Condition ([Win32]::MoveWindow($Hwnd, 100, 80, 900, 650, $true)) `
+    -Message "$testName - initial window rectangle set"
 Start-Sleep -Milliseconds 300
 
 # ============================================================

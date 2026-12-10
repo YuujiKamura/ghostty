@@ -207,12 +207,18 @@ try {
     Test-Assert -Condition ($null -ne $btn) -Message "$testName - add-tab split button found"
     $ec = $null
     Test-Assert -Condition ($btn.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$ec)) -Message "$testName - split button expandable"
-    $ec.Expand(); Start-Sleep -Milliseconds 1200
+    $ec.Expand()
     $miCond = New-Object System.Windows.Automation.AndCondition(
         (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)),
-        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$new.ProcessId)))
-    $item = @([System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Descendants, $miCond)) |
-        Where-Object { $_.Current.Name -eq "再起動してタブを復元" } | Select-Object -First 1
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$new.ProcessId)),
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, "再起動してタブを復元")))
+    $menu = @{ Item = $null }
+    Wait-Condition -TimeoutMs 6000 -Description "restart menu item for PID $($new.ProcessId)" -ScriptBlock {
+        $menu.Item = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+            [System.Windows.Automation.TreeScope]::Descendants, $miCond)
+        return $null -ne $menu.Item
+    }
+    $item = $menu.Item
     Test-Assert -Condition ($null -ne $item) -Message "$testName - restart menu item present"
     $inv = $null
     [void]$item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)

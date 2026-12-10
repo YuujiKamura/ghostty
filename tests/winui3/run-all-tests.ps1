@@ -36,37 +36,41 @@ if (-not (Test-Path $ExePath)) {
     exit 1
 }
 
-# Resolve deckpilot: build from vendor submodule if needed, fall back to PATH
-$deckpilotVendorDir = Join-Path $PSScriptRoot "..\..\vendor\deckpilot"
-$deckpilotBuildDir = Join-Path $PSScriptRoot "..\..\zig-out-winui3\bin"
-$deckpilot = Join-Path $deckpilotBuildDir "deckpilot.exe"
+# Resolve Deckpilot only when a shared-window test needs it.
+function Resolve-Deckpilot {
+    # Resolve deckpilot: build from vendor submodule if needed, fall back to PATH
+    $deckpilotVendorDir = Join-Path $PSScriptRoot "..\..\vendor\deckpilot"
+    $deckpilotBuildDir = Join-Path $PSScriptRoot "..\..\zig-out-winui3\bin"
+    $deckpilot = Join-Path $deckpilotBuildDir "deckpilot.exe"
 
-if (-not (Test-Path $deckpilot)) {
-    if (Test-Path (Join-Path $deckpilotVendorDir "go.mod")) {
-        Write-Host "Building deckpilot from vendor/deckpilot ..." -ForegroundColor Cyan
-        $goCmd = Get-Command go -ErrorAction SilentlyContinue
-        if (-not $goCmd) {
-            # Common Go install location on Windows
-            $defaultGo = Join-Path $env:ProgramFiles "Go\bin\go.exe"
-            if (Test-Path $defaultGo) { $goCmd = Get-Item $defaultGo }
-        }
-        if ($goCmd) {
-            $goExe = if ($goCmd -is [System.IO.FileInfo]) { $goCmd.FullName } else { $goCmd.Source }
-            Push-Location (Resolve-Path $deckpilotVendorDir)
-            & $goExe build -o $deckpilot . 2>&1 | Write-Host
-            Pop-Location
-        } else {
-            Write-Host "  WARN: go not found, cannot build deckpilot" -ForegroundColor Yellow
+    if (-not (Test-Path $deckpilot)) {
+        if (Test-Path (Join-Path $deckpilotVendorDir "go.mod")) {
+            Write-Host "Building deckpilot from vendor/deckpilot ..." -ForegroundColor Cyan
+            $goCmd = Get-Command go -ErrorAction SilentlyContinue
+            if (-not $goCmd) {
+                # Common Go install location on Windows
+                $defaultGo = Join-Path $env:ProgramFiles "Go\bin\go.exe"
+                if (Test-Path $defaultGo) { $goCmd = Get-Item $defaultGo }
+            }
+            if ($goCmd) {
+                $goExe = if ($goCmd -is [System.IO.FileInfo]) { $goCmd.FullName } else { $goCmd.Source }
+                Push-Location (Resolve-Path $deckpilotVendorDir)
+                & $goExe build -o $deckpilot . 2>&1 | Write-Host
+                Pop-Location
+            } else {
+                Write-Host "  WARN: go not found, cannot build deckpilot" -ForegroundColor Yellow
+            }
         }
     }
+    # Fall back to user PATH
+    if (-not (Test-Path $deckpilot)) {
+        $inPath = (Get-Command deckpilot -ErrorAction SilentlyContinue)
+        if ($inPath) { $deckpilot = $inPath.Source }
+    }
+    # Export for test-helpers.psm1
+    $env:DECKPILOT_EXE = $deckpilot
+    return $deckpilot
 }
-# Fall back to user PATH
-if (-not (Test-Path $deckpilot)) {
-    $inPath = (Get-Command deckpilot -ErrorAction SilentlyContinue)
-    if ($inPath) { $deckpilot = $inPath.Source }
-}
-# Export for test-helpers.psm1
-$env:DECKPILOT_EXE = $deckpilot
 
 $results = @()
 
@@ -115,6 +119,24 @@ $phase3Tests = @(
     "phase3-input-tab-routing"
 )
 
+$standaloneTests = @(
+    "test-10-cold-start-perf",
+    "test-11-window-stack",
+    "test-12-split-view",
+    "test-13-restart-restore",
+    "test-14-tab-strip-width"
+)
+
+if ($Only) {
+    $knownTests = $phase1Tests + $phase2Tests + $phase3Tests + $standaloneTests
+    if ($IncludeStress) { $knownTests += "stress-repro-197", "stress-window-ops", "stress-soak" }
+    if ($IncludeRegressionRepro) { $knownTests += "phase5-regression-repro" }
+    $unknownTests = @($failedNames | Where-Object { $_ -notin $knownTests })
+    if ($failedNames.Count -eq 0 -or $unknownTests.Count -gt 0) {
+        throw "Invalid -Only selection: $($Only -join ', ')"
+    }
+}
+
 # --- OnlyFailed: filter ---
 if ($failedNames) {
     $phase1Tests = @($phase1Tests | Where-Object { $_ -in $failedNames })
@@ -122,12 +144,10 @@ if ($failedNames) {
     $phase3Tests = @($phase3Tests | Where-Object { $_ -in $failedNames })
 }
 
-$needGhostty = ($phase1Tests.Count -gt 0 -or $phase2Tests.Count -gt 0 -or $phase3Tests.Count -gt 0)
-if (-not $needGhostty) {
-    Write-Host "  SKIP: No tests to run" -ForegroundColor DarkGray
-    @() | ConvertTo-Json -Depth 2 | Set-Content (Join-Path $PSScriptRoot ".last-results.json") -Encoding UTF8
-    exit 0
-}
+$stressNames = @("stress-repro-197", "stress-window-ops", "stress-soak")
+$shouldRunStress = $IncludeStress -and (-not $failedNames -or @($stressNames | Where-Object { $_ -in $failedNames }).Count -gt 0)
+$needGhostty = ($phase1Tests.Count -gt 0 -or $phase2Tests.Count -gt 0 -or $phase3Tests.Count -gt 0 -or $shouldRunStress)
+$env:GHOSTTY_CONTROL_PLANE = "1"
 
 # ============================================================
 # Helper: run a named test block, record result
@@ -211,75 +231,77 @@ if ($shouldRunPerf) {
 # ============================================================
 # Launch Ghostty 1 (test target)
 # ============================================================
-Write-Host "`n=== Launching Ghostty 1 (test target) ===" -ForegroundColor Cyan
-$env:GHOSTTY_CONTROL_PLANE = "1"
+if ($needGhostty) {
+    $deckpilot = Resolve-Deckpilot
+    Write-Host "`n=== Launching Ghostty 1 (test target) ===" -ForegroundColor Cyan
 
-# Clean stale ghostty session files
-$ghosttySessionDir = Join-Path $env:LOCALAPPDATA "ghostty\control-plane\winui3\sessions"
-foreach ($sessionDir in @($ghosttySessionDir, (Join-Path $env:LOCALAPPDATA "WindowsTerminal\control-plane\winui3\sessions"))) {
-    if (Test-Path $sessionDir) {
-        Get-ChildItem "$sessionDir\ghostty-*.session" -ErrorAction SilentlyContinue | ForEach-Object {
-            $content = Get-Content $_.FullName -Raw
-            if ($content -match 'pid=(\d+)') {
-                $sessionPid = [int]$Matches[1]
-                $liveProc = Get-Process -Id $sessionPid -ErrorAction SilentlyContinue
-                $isGhostty = $liveProc -and ($liveProc.ProcessName -eq 'ghostty')
-                if (-not $isGhostty) {
-                    Remove-Item $_.FullName -Force
-                    Write-Host "  Cleaned stale session: $($_.Name)" -ForegroundColor DarkGray
+    # Clean stale ghostty session files
+    $ghosttySessionDir = Join-Path $env:LOCALAPPDATA "ghostty\control-plane\winui3\sessions"
+    foreach ($sessionDir in @($ghosttySessionDir, (Join-Path $env:LOCALAPPDATA "WindowsTerminal\control-plane\winui3\sessions"))) {
+        if (Test-Path $sessionDir) {
+            Get-ChildItem "$sessionDir\ghostty-*.session" -ErrorAction SilentlyContinue | ForEach-Object {
+                $content = Get-Content $_.FullName -Raw
+                if ($content -match 'pid=(\d+)') {
+                    $sessionPid = [int]$Matches[1]
+                    $liveProc = Get-Process -Id $sessionPid -ErrorAction SilentlyContinue
+                    $isGhostty = $liveProc -and ($liveProc.ProcessName -eq 'ghostty')
+                    if (-not $isGhostty) {
+                        Remove-Item $_.FullName -Force
+                        Write-Host "  Cleaned stale session: $($_.Name)" -ForegroundColor DarkGray
+                    }
                 }
             }
         }
     }
-}
 
-$proc = Start-Ghostty -ExePath $ExePath
-$hwnd = [IntPtr]::Zero
+    $proc = Start-Ghostty -ExePath $ExePath
+    $hwnd = [IntPtr]::Zero
 
-try {
-    $hwnd = Find-GhosttyWindow -ProcessId $proc.Id -TimeoutMs 15000
-    Write-Host "  Window ready: HWND=0x$($hwnd.ToString('X'))" -ForegroundColor Green
-} catch {
-    Write-Host "FATAL: Could not find Ghostty window: $_" -ForegroundColor Red
-    Stop-Ghostty -Process $proc
-    exit 1
-}
-
-# Give XAML a brief moment to start initializing — Register-GhosttyCP itself
-# retries for async CP DLL registration, so this just shaves the first poll.
-Start-Sleep -Milliseconds 500
-
-# CP-session discovery is LAZY + memoized — never latched.
-#
-# Why: Register-GhosttyCP races async CP registration. A single startup
-# probe that loses that race used to latch $sessionName = "" for the whole
-# run, so every CP-dependent test downstream threw "No CP session
-# available" even after the session became discoverable seconds later —
-# one unlucky 8s window failed phase2/phase3 deterministically.
-#
-# Get-CpSession discovers on first need and caches only SUCCESS: a failed
-# probe is not remembered, so a later test re-probes and can still succeed
-# once registration completes. Slow CP registration now costs the first
-# CP-using test a few extra seconds instead of failing the suite.
-$script:cpSessionName = $null
-function Get-CpSession {
-    param([int]$TimeoutMs = 20000)
-    if ($script:cpSessionName) { return $script:cpSessionName }
-    $name = Register-GhosttyCP -ProcessId $proc.Id -TimeoutMs $TimeoutMs
-    if ($name) {
-        $script:cpSessionName = $name
-        $env:GHOSTTY_CP_SESSION = $name
+    try {
+        $hwnd = Find-GhosttyWindow -ProcessId $proc.Id -TimeoutMs 15000
+        Write-Host "  Window ready: HWND=0x$($hwnd.ToString('X'))" -ForegroundColor Green
+    } catch {
+        Write-Host "FATAL: Could not find Ghostty window: $_" -ForegroundColor Red
+        Stop-Ghostty -Process $proc
+        exit 1
     }
-    return $name
-}
 
-# Warm-up probe — non-fatal. Just shaves latency off the first real use;
-# a miss here is fine because every CP-dependent test re-probes via Get-CpSession.
-$sessionName = Get-CpSession -TimeoutMs 8000
-if ($sessionName) {
-    Write-Host "  CP session: $sessionName" -ForegroundColor Green
-} else {
-    Write-Host "  WARN: CP session not yet registered — tests will re-probe lazily" -ForegroundColor Yellow
+    # Give XAML a brief moment to start initializing — Register-GhosttyCP itself
+    # retries for async CP DLL registration, so this just shaves the first poll.
+    Start-Sleep -Milliseconds 500
+
+    # CP-session discovery is LAZY + memoized — never latched.
+    #
+    # Why: Register-GhosttyCP races async CP registration. A single startup
+    # probe that loses that race used to latch $sessionName = "" for the whole
+    # run, so every CP-dependent test downstream threw "No CP session
+    # available" even after the session became discoverable seconds later —
+    # one unlucky 8s window failed phase2/phase3 deterministically.
+    #
+    # Get-CpSession discovers on first need and caches only SUCCESS: a failed
+    # probe is not remembered, so a later test re-probes and can still succeed
+    # once registration completes. Slow CP registration now costs the first
+    # CP-using test a few extra seconds instead of failing the suite.
+    $script:cpSessionName = $null
+    function Get-CpSession {
+        param([int]$TimeoutMs = 20000)
+        if ($script:cpSessionName) { return $script:cpSessionName }
+        $name = Register-GhosttyCP -ProcessId $proc.Id -TimeoutMs $TimeoutMs
+        if ($name) {
+            $script:cpSessionName = $name
+            $env:GHOSTTY_CP_SESSION = $name
+        }
+        return $name
+    }
+
+    # Warm-up probe — non-fatal. Just shaves latency off the first real use;
+    # a miss here is fine because every CP-dependent test re-probes via Get-CpSession.
+    $sessionName = Get-CpSession -TimeoutMs 8000
+    if ($sessionName) {
+        Write-Host "  CP session: $sessionName" -ForegroundColor Green
+    } else {
+        Write-Host "  WARN: CP session not yet registered — tests will re-probe lazily" -ForegroundColor Yellow
+    }
 }
 
 # ============================================================
@@ -402,7 +424,9 @@ foreach ($testBaseName in @("test-02b-ime-overlay", "test-02c-drag-bar", "test-0
 # ============================================================
 Write-Host "`n=== Phase 2: CP roundtrip ===" -ForegroundColor Cyan
 
-if (-not (Test-Path $deckpilot)) {
+if ($phase2Tests.Count -eq 0) {
+    Write-Host "  SKIP: no phase 2 tests selected" -ForegroundColor DarkGray
+} elseif (-not (Test-Path $deckpilot)) {
     Write-Host "  SKIP: deckpilot.exe not found at $deckpilot" -ForegroundColor Yellow
 } else {
 
@@ -446,7 +470,9 @@ if (-not (Test-Path $deckpilot)) {
 # ============================================================
 Write-Host "`n=== Phase 3: CP input ===" -ForegroundColor Cyan
 
-if (-not (Test-Path $deckpilot)) {
+if ($phase3Tests.Count -eq 0) {
+    Write-Host "  SKIP: no phase 3 tests selected" -ForegroundColor DarkGray
+} elseif (-not (Test-Path $deckpilot)) {
     Write-Host "  SKIP: deckpilot.exe not found at $deckpilot" -ForegroundColor Yellow
 } else {
 
@@ -554,7 +580,7 @@ if ("phase3-input-tab-routing" -in $phase3Tests) {
 # ============================================================
 Write-Host "`n=== Phase 4: Stress tests ===" -ForegroundColor Cyan
 
-if (-not $IncludeStress) {
+if (-not $shouldRunStress) {
     Write-Host "  SKIP: stress tests (use -IncludeStress to run)" -ForegroundColor DarkGray
 } else {
     $stressScripts = @(
@@ -563,6 +589,7 @@ if (-not $IncludeStress) {
         @{ Name = "stress-soak";           Path = Join-Path $PSScriptRoot "..\..\scripts\winui3-soak-test.ps1" }
     )
     foreach ($s in $stressScripts) {
+        if ($failedNames -and $s.Name -notin $failedNames) { continue }
         if (-not (Test-Path $s.Path)) {
             Write-Host "  SKIP: $($s.Name) (not found)" -ForegroundColor Yellow
             continue
@@ -576,8 +603,10 @@ if (-not $IncludeStress) {
 # ============================================================
 # Cleanup: Stop Ghostty 1
 # ============================================================
-Write-Host "`n=== Stopping Ghostty ===" -ForegroundColor Cyan
-Stop-Ghostty -Process $proc
+if ($needGhostty) {
+    Write-Host "`n=== Stopping Ghostty ===" -ForegroundColor Cyan
+    Stop-Ghostty -Process $proc
+}
 
 # ============================================================
 # Phase 6: Window stacking (self-contained — launches its own 2 ghosttys)
@@ -661,7 +690,7 @@ if ($shouldRunStrip) {
 # ============================================================
 Write-Host "`n=== Phase 5: Regression repro ===" -ForegroundColor Cyan
 
-if (-not $IncludeRegressionRepro) {
+if (-not $IncludeRegressionRepro -or ($failedNames -and "phase5-regression-repro" -notin $failedNames)) {
     Write-Host "  SKIP: regression repro (use -IncludeRegressionRepro to run, ~3 min)" -ForegroundColor DarkGray
 } else {
     $reproPath = Join-Path $PSScriptRoot "repro_panic_in_panic_under_load.ps1"

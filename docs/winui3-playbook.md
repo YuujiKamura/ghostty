@@ -197,6 +197,27 @@ Check:
 - generator truth in `win-zig-bindgen`
 - exception boundary before editing `com_native.zig`
 
+### TabView UIA smoke reports zero tabs
+
+Run the three TabView checks independently:
+
+```powershell
+pwsh -NoProfile -File tests/winui3/run-all-tests.ps1 -SkipBuild -Only test-12-split-view,test-13-restart-restore,test-14-tab-strip-width
+```
+
+Compare the UIA result with `TabViewRoot.xbf loaded into RootGrid` and
+`TabItems.size` in the matching PID's debug log. On 2026-12-10 the app
+logged a successful XBF load and one added tab during the failed push
+run. The same HEAD later reported one tab in UIA with the installed
+assets. The three checks also passed with the tracked XBF and PRI kept
+together. Record the XBF and PRI hashes when comparing runs, since build
+output can contain a Debug PRI alongside a prebuilt XBF.
+
+Scope descendant searches to the actual `GhosttyWindow` HWND. Search
+the desktop UIA tree for the separate flyout and match its process ID.
+The resize test sets its own starting rectangle because a new window can
+inherit the desktop-sized rectangle of an existing window.
+
 ### 4. WebView2 shows a blank page and never starts a browser process
 
 Seen 2026-12-05 (Windows App SDK 1.6.250108002, WebView2 SDK 1.0.2651.64,
