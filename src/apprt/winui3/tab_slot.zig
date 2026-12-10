@@ -16,6 +16,7 @@ const com_native = @import("com_native.zig");
 const native_interop = @import("native_interop.zig");
 const os = @import("os.zig");
 const d3d = @import("surface_d3d.zig");
+const util = @import("util.zig");
 
 const log = std.log.scoped(.winui3_tab_slot);
 
@@ -544,10 +545,10 @@ pub const WebPayload = struct {
 };
 
 pub const SurfacePayload = struct {
-    /// Duplicated DirectComposition surface handle owned by this process.
-    /// Set to `null` once ownership is transferred to `SlotChrome`.
+    /// Borrowed DXGI shared texture handle. The producer keeps the texture
+    /// alive until the UI thread has opened and copied it.
     handle: ?os.HANDLE,
-    /// Source process ID (for logging / diagnostics).
+    /// Source process ID and destination for surface events.
     pid: u32,
     caption_utf8: ?[]u8 = null,
 
@@ -1594,30 +1595,25 @@ pub fn buildSurfaceFrameXaml(
     });
     try out.appendSlice(allocator, "\" Padding=\"6\">");
 
-    const has_caption = if (caption_utf8) |c| std.mem.trim(u8, c, " \t").len > 0 else false;
-    if (has_caption) {
-        try out.appendSlice(
-            allocator,
-            "<Grid RowSpacing=\"8\">" ++
-                "<Grid.RowDefinitions><RowDefinition Height=\"Auto\"/><RowDefinition Height=\"*\"/></Grid.RowDefinitions>" ++
-                "<Border Grid.Row=\"0\" Background=\"#181D2B\" BorderBrush=\"#2A3347\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"10,6,36,6\">" ++
-                "<TextBlock FontSize=\"12\" FontWeight=\"SemiBold\" Foreground=\"#E2E8F0\" TextTrimming=\"CharacterEllipsis\" Text=\"",
-        );
-        try appendXmlEscaped(allocator, &out, std.mem.trim(u8, caption_utf8.?, " \t"));
-        try out.appendSlice(
-            allocator,
-            "\"/></Border>" ++
-                "<Grid x:Name=\"SlotSurfaceHost\" Grid.Row=\"1\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
-                "HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Stretch\"/>" ++
-                "</Grid>",
-        );
-    } else {
-        try out.appendSlice(
-            allocator,
-            "<Grid x:Name=\"SlotSurfaceHost\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
-                "HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Stretch\"/>",
-        );
-    }
+    const caption = std.mem.trim(u8, caption_utf8 orelse "", " \t");
+    try out.appendSlice(allocator, "<Grid>" ++
+        "<Grid.RowDefinitions><RowDefinition Height=\"Auto\"/><RowDefinition Height=\"*\"/></Grid.RowDefinitions>" ++
+        "<ContentControl x:Name=\"SlotSurfaceCaption\" IsTabStop=\"False\" IsHitTestVisible=\"False\" " ++
+        "Background=\"#181D2B\" BorderBrush=\"#2A3347\" BorderThickness=\"1\" CornerRadius=\"6\" " ++
+        "Padding=\"10,6,36,6\" Margin=\"0,0,0,8\" HorizontalContentAlignment=\"Stretch\" ");
+    if (caption.len == 0) try out.appendSlice(allocator, "Visibility=\"Collapsed\" ");
+    try out.appendSlice(allocator, "Content=\"");
+    try appendXmlEscaped(allocator, &out, caption);
+    try out.appendSlice(allocator, "\"><ContentControl.ContentTemplate><DataTemplate>" ++
+        "<TextBlock FontSize=\"12\" FontWeight=\"SemiBold\" Foreground=\"#E2E8F0\" TextTrimming=\"CharacterEllipsis\" Text=\"{Binding}\"/>" ++
+        "</DataTemplate></ContentControl.ContentTemplate></ContentControl>" ++
+        "<Grid x:Name=\"SlotSurfaceHost\" Grid.Row=\"1\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
+        "HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Stretch\">" ++
+        "<Button x:Name=\"SlotSurfaceFocus\" " ++
+        "AutomationProperties.Name=\"Surface preview\" IsTabStop=\"True\" IsHitTestVisible=\"False\" " ++
+        "Width=\"1\" Height=\"1\" MinWidth=\"0\" MinHeight=\"0\" Padding=\"0\" Opacity=\"0\"/>" ++
+        "</Grid>" ++
+        "</Grid>");
 
     try out.appendSlice(allocator, "</Border>");
     return try out.toOwnedSlice(allocator);
@@ -1948,6 +1944,10 @@ pub const SlotChrome = struct {
     surface_size_token: gen.EventRegistrationToken = 0,
     surface_size_on_host: bool = false,
     surface_ptr_tokens: [6]gen.EventRegistrationToken = .{ 0, 0, 0, 0, 0, 0 },
+    surface_key_tokens: [2]gen.EventRegistrationToken = .{ 0, 0 },
+    surface_focus: ?*com.IUIElement = null,
+    surface_caption: ?*winrt.IInspectable = null,
+    surface_caption_text: ?[]u8 = null,
     surface_dragging: bool = false,
     surface_bound: bool = false,
 
@@ -1969,6 +1969,8 @@ pub const SlotChrome = struct {
                 if (self.surface_ptr_tokens[3] != 0) ue.RemovePointerWheelChanged(self.surface_ptr_tokens[3]) catch {};
                 if (self.surface_ptr_tokens[4] != 0) ue.RemovePointerCanceled(self.surface_ptr_tokens[4]) catch {};
                 if (self.surface_ptr_tokens[5] != 0) ue.RemovePointerCaptureLost(self.surface_ptr_tokens[5]) catch {};
+                if (self.surface_key_tokens[0] != 0) ue.RemovePreviewKeyDown(self.surface_key_tokens[0]) catch {};
+                if (self.surface_key_tokens[1] != 0) ue.RemovePreviewKeyUp(self.surface_key_tokens[1]) catch {};
             } else |_| {}
             if (self.surface_size_on_host and self.surface_size_token != 0) {
                 if (host.queryInterface(com.IFrameworkElement)) |fe| {
@@ -1980,6 +1982,13 @@ pub const SlotChrome = struct {
             self.surface_host = null;
         }
         self.surface_ptr_tokens = .{ 0, 0, 0, 0, 0, 0 };
+        self.surface_key_tokens = .{ 0, 0 };
+        if (self.surface_focus) |focus| focus.release();
+        self.surface_focus = null;
+        if (self.surface_caption) |caption| _ = caption.release();
+        self.surface_caption = null;
+        if (self.surface_caption_text) |caption| std.heap.page_allocator.free(caption);
+        self.surface_caption_text = null;
         if (self.surface_panel) |panel| {
             if (panel.queryInterface(com.IFrameworkElement)) |fe| {
                 defer fe.release();
@@ -1991,7 +2000,8 @@ pub const SlotChrome = struct {
         self.surface_size_token = 0;
         self.surface_size_on_host = false;
         if (self.surface_native) |native| {
-            native.setSwapChain(null) catch {};
+            // The panel owns its swap-chain reference. SetSwapChain(null)
+            // can fault after the XAML Island starts tearing down.
             native.release();
             self.surface_native = null;
         }
@@ -2043,11 +2053,12 @@ pub const SlotChrome = struct {
 };
 
 const ChromePointerDelegate = gen.PointerEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
+const ChromeKeyDelegate = gen.KeyEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
 const ChromeTappedDelegate = gen.TappedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
 const ChromeRoutedDelegate = gen.RoutedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
 const ChromeSizeChangedDelegate = gen.SizeChangedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
 
-/// Non-blocking background pipe dispatcher for external surface pointer/resize events.
+/// Non-blocking background pipe dispatcher for external surface input and resize events.
 /// Keeps all named-pipe I/O off the WinUI 3 UI STA thread (deadlock-discipline.md).
 const SurfaceEventBus = struct {
     const CAP = 64;
@@ -2140,8 +2151,24 @@ const SurfaceEventBus = struct {
     fn sendSurfaceEventBlocking(pid: u32, msg: []const u8) void {
         var pipe_buf: [128]u8 = undefined;
         const pipe_name = std.fmt.bufPrintZ(&pipe_buf, "\\\\.\\pipe\\ghostty-surface-evt-{d}", .{pid}) catch return;
-        const h = os.CreateFileA(
-            pipe_name.ptr,
+        var h = openEventPipe(pipe_name.ptr);
+        if (h == os.INVALID_HANDLE_VALUE) {
+            // Consecutive key messages can arrive before a single-instance
+            // receiver has disconnected the previous client and listened again.
+            // Wait only on the worker and skip a producer whose pipe disappeared.
+            const ERROR_PIPE_BUSY = 231;
+            if (os.GetLastError() != ERROR_PIPE_BUSY or os.WaitNamedPipeA(pipe_name.ptr, 20) == 0) return;
+            h = openEventPipe(pipe_name.ptr);
+            if (h == os.INVALID_HANDLE_VALUE) return;
+        }
+        defer std.os.windows.CloseHandle(h);
+        var written: os.DWORD = 0;
+        _ = os.WriteFile(h, msg.ptr, @intCast(msg.len), &written, null);
+    }
+
+    fn openEventPipe(name: [*:0]const u8) os.HANDLE {
+        return os.CreateFileA(
+            name,
             os.GENERIC_WRITE,
             0,
             null,
@@ -2149,10 +2176,6 @@ const SurfaceEventBus = struct {
             0,
             null,
         );
-        if (h == os.INVALID_HANDLE_VALUE) return;
-        defer std.os.windows.CloseHandle(h);
-        var written: os.DWORD = 0;
-        _ = os.WriteFile(h, msg.ptr, @intCast(msg.len), &written, null);
     }
 };
 
@@ -2216,6 +2239,41 @@ fn notifySurfaceResize(chrome: *SlotChrome) void {
     surface_event_bus.enqueue(chrome.surface_pid, msg, false, true);
 }
 
+fn commitSurfaceProducer(chrome: *SlotChrome, pid: u32, handle: os.HANDLE) void {
+    if (chrome.surface_pid != pid) {
+        chrome.surface_last_req_w = 0;
+        chrome.surface_last_req_h = 0;
+        chrome.surface_dragging = false;
+        chrome.surface_pid = pid;
+    }
+    chrome.surface_handle = handle;
+}
+
+fn updateSurfaceCaption(chrome: *SlotChrome, caption_utf8: ?[]const u8) !void {
+    const caption = std.mem.trim(u8, caption_utf8 orelse "", " \t");
+    if (std.mem.eql(u8, caption, chrome.surface_caption_text orelse "")) return;
+    const visual = chrome.surface_caption orelse return;
+    const control = try visual.queryInterface(com.IContentControl);
+    defer control.release();
+    const element = try visual.queryInterface(com.IUIElement);
+    defer element.release();
+    const text = try std.heap.page_allocator.dupe(u8, caption);
+    errdefer std.heap.page_allocator.free(text);
+    if (caption.len == 0) {
+        try element.SetVisibility(gen.Visibility.Collapsed);
+        try control.SetContent(null);
+    } else {
+        const hstr = try winrt.hstringRuntime(std.heap.page_allocator, caption);
+        defer winrt.deleteHString(hstr);
+        const boxed = try util.boxString(hstr);
+        defer _ = boxed.release();
+        try control.SetContent(@ptrCast(boxed));
+        try element.SetVisibility(gen.Visibility.Visible);
+    }
+    if (chrome.surface_caption_text) |previous| std.heap.page_allocator.free(previous);
+    chrome.surface_caption_text = text;
+}
+
 fn copyAndPresentShared(
     chrome: *SlotChrome,
     device: *d3d.ID3D11Device,
@@ -2237,15 +2295,6 @@ fn copyAndPresentShared(
         return false;
     };
 
-    if (desc.Width != chrome.surface_tex_w or desc.Height != chrome.surface_tex_h) {
-        sc.resizeBuffers(2, desc.Width, desc.Height, .B8G8R8A8_UNORM, 0) catch |err| {
-            log.warn("tab_slot: ResizeBuffers {}x{} failed err={}", .{ desc.Width, desc.Height, err });
-            return false;
-        };
-        chrome.surface_tex_w = desc.Width;
-        chrome.surface_tex_h = desc.Height;
-    }
-
     const km_opt = src_tex.queryKeyedMutex();
     defer if (km_opt) |km| km.release();
     if (km_opt) |km| {
@@ -2256,6 +2305,15 @@ fn copyAndPresentShared(
     }
     defer if (km_opt) |km| km.releaseSync(0);
 
+    if (desc.Width != chrome.surface_tex_w or desc.Height != chrome.surface_tex_h) {
+        sc.resizeBuffers(2, desc.Width, desc.Height, .B8G8R8A8_UNORM, 0) catch |err| {
+            log.warn("tab_slot: ResizeBuffers {}x{} failed err={}", .{ desc.Width, desc.Height, err });
+            return false;
+        };
+        chrome.surface_tex_w = desc.Width;
+        chrome.surface_tex_h = desc.Height;
+    }
+
     const back_buf = sc.getBuffer(0) catch return false;
     defer back_buf.release();
     ctx.copyResource(@ptrCast(back_buf), @ptrCast(src_tex));
@@ -2265,12 +2323,20 @@ fn copyAndPresentShared(
     return true;
 }
 
-fn refreshBoundSurface(chrome: *SlotChrome, handle: os.HANDLE) bool {
+fn refreshBoundSurface(chrome: *SlotChrome, pid: u32, handle: os.HANDLE) bool {
     const device = chrome.surface_d3d_device orelse return false;
     const ctx = chrome.surface_d3d_ctx orelse return false;
     const sc = chrome.surface_swap_chain orelse return false;
     if (!copyAndPresentShared(chrome, device, ctx, sc, handle)) return false;
-    chrome.surface_handle = handle;
+    if (chrome.surface_pid != pid and chrome.surface_dragging) {
+        if (chrome.surface_host) |host| {
+            if (host.queryInterface(com.IUIElement)) |element| {
+                defer element.release();
+                element.ReleasePointerCaptures() catch {};
+            } else |_| {}
+        }
+    }
+    commitSurfaceProducer(chrome, pid, handle);
     return true;
 }
 
@@ -2285,6 +2351,36 @@ fn sendSurfaceEvent(pid: u32, kind: []const u8, x_norm: f64, y_norm: f64, wheel:
     var msg_buf: [160]u8 = undefined;
     const msg = std.fmt.bufPrint(&msg_buf, "PTR|{s}|{d:.5}|{d:.5}|{d}|{d}\n", .{ kind, x_norm, y_norm, wheel, buttons }) catch return;
     surface_event_bus.enqueue(pid, msg, std.mem.eql(u8, kind, "move"), false);
+}
+
+const SurfaceKeyAction = enum { down, up };
+
+fn formatSurfaceKey(buf: []u8, action: SurfaceKeyAction, vk: u32, shift: bool, ctrl: bool, alt: bool) ![]const u8 {
+    const mods = @as(u3, @intFromBool(shift)) |
+        (@as(u3, @intFromBool(ctrl)) << 1) |
+        (@as(u3, @intFromBool(alt)) << 2);
+    return std.fmt.bufPrint(buf, "KEY|{s}|{d}|{d}\n", .{ @tagName(action), vk, mods });
+}
+
+fn dispatchSurfaceKey(chrome: *SlotChrome, action: SurfaceKeyAction, args: ?*anyopaque) void {
+    if (!chrome.surface_bound or chrome.surface_pid == 0) return;
+    const event: *com.IKeyRoutedEventArgs = @ptrCast(@alignCast(args orelse return));
+    const vk: u32 = @bitCast(event.Key() catch return);
+    const VK_SHIFT = 0x10;
+    const VK_CONTROL = 0x11;
+    const VK_MENU = 0x12;
+    var buf: [32]u8 = undefined;
+    const msg = formatSurfaceKey(&buf, action, vk, os.GetKeyState(VK_SHIFT) < 0, os.GetKeyState(VK_CONTROL) < 0, os.GetKeyState(VK_MENU) < 0) catch return;
+    surface_event_bus.enqueue(chrome.surface_pid, msg, false, false);
+    event.SetHandled(true) catch {};
+}
+
+fn onSurfaceKeyDown(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    dispatchSurfaceKey(chrome, .down, args);
+}
+
+fn onSurfaceKeyUp(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    dispatchSurfaceKey(chrome, .up, args);
 }
 
 fn dispatchSurfacePointer(chrome: *SlotChrome, kind: []const u8, args: ?*anyopaque, include_wheel: bool) void {
@@ -2324,6 +2420,11 @@ fn dispatchSurfacePointer(chrome: *SlotChrome, kind: []const u8, args: ?*anyopaq
 
     if (std.mem.eql(u8, kind, "press")) {
         if (!in_bounds) return;
+        if (chrome.surface_bound) {
+            if (chrome.surface_focus) |focus| {
+                _ = focus.focus(com.FocusState.Programmatic) catch false;
+            }
+        }
         chrome.surface_dragging = true;
         if (ea.Pointer()) |ptr| {
             defer ptr.release();
@@ -2891,8 +2992,9 @@ pub const SurfaceSlots = struct {
             const chrome = self.chromeFor(edge);
             if (chrome.surface_bound and surf.handle != null) {
                 const new_handle = surf.handle.?;
-                chrome.surface_pid = surf.pid;
-                if (refreshBoundSurface(chrome, new_handle)) {
+                if (refreshBoundSurface(chrome, surf.pid, new_handle)) {
+                    updateSurfaceCaption(chrome, surf.caption_utf8) catch |err| log.warn("tab_slot: updating surface caption failed: {}", .{err});
+                    notifySurfaceResize(chrome);
                     surf.handle = null;
                     return;
                 }
@@ -2948,7 +3050,7 @@ pub const SurfaceSlots = struct {
             },
             .surface => |*surf| {
                 const handle = surf.handle orelse return error.InvalidHandle;
-                const frame_xaml = try buildSurfaceFrameXaml(alloc, edge, surf.caption_utf8);
+                const frame_xaml = try buildSurfaceFrameXaml(alloc, edge, null);
                 defer alloc.free(frame_xaml);
                 const loaded = loadTrustedXaml(alloc, xaml_reader, frame_xaml) catch |err| {
                     log.warn("applyUpdate(surface): loadTrustedXaml failed: {}", .{err});
@@ -2958,6 +3060,16 @@ pub const SurfaceSlots = struct {
 
                 const frame_fe = try loaded.queryInterface(com.IFrameworkElement);
                 defer frame_fe.release();
+                const caption_name = try winrt.hstring("SlotSurfaceCaption");
+                defer winrt.deleteHString(caption_name);
+                const caption_raw = try frame_fe.FindName(caption_name);
+                const caption: *winrt.IInspectable = @ptrCast(@alignCast(caption_raw));
+                defer _ = caption.release();
+                const focus_name = try winrt.hstring("SlotSurfaceFocus");
+                defer winrt.deleteHString(focus_name);
+                const focus_raw = try frame_fe.FindName(focus_name);
+                const focus_insp: *winrt.IInspectable = @ptrCast(@alignCast(focus_raw));
+                defer _ = focus_insp.release();
                 const host_name = try winrt.hstring("SlotSurfaceHost");
                 defer winrt.deleteHString(host_name);
                 const host_gen = frame_fe.FindName(host_name) catch |err| {
@@ -3026,10 +3138,22 @@ pub const SurfaceSlots = struct {
                 } else |_| panel_fe.AddSizeChanged(size_delegate.comPtr()) catch 0;
 
                 // Register pointer/wheel/cancel/capture-lost forwarding handlers on host_insp.
+                chrome.surface_focus = try focus_insp.queryInterface(com.IUIElement);
                 _ = host_insp.addRef();
                 chrome.surface_host = host_insp;
+                _ = caption.addRef();
+                chrome.surface_caption = caption;
+                updateSurfaceCaption(chrome, surf.caption_utf8) catch |err| log.warn("tab_slot: setting surface caption failed: {}", .{err});
                 if (host_insp.queryInterface(com.IUIElement)) |host_ue| {
                     defer host_ue.release();
+                    if (ChromeKeyDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfaceKeyDown, &com.IID_KeyEventHandler)) |d| {
+                        defer d.release();
+                        chrome.surface_key_tokens[0] = host_ue.AddPreviewKeyDown(d.comPtr()) catch 0;
+                    } else |_| {}
+                    if (ChromeKeyDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfaceKeyUp, &com.IID_KeyEventHandler)) |d| {
+                        defer d.release();
+                        chrome.surface_key_tokens[1] = host_ue.AddPreviewKeyUp(d.comPtr()) catch 0;
+                    } else |_| {}
                     if (ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfacePointerPressed, &com.IID_PointerEventHandler)) |d| {
                         defer d.release();
                         chrome.surface_ptr_tokens[0] = host_ue.AddPointerPressed(d.comPtr()) catch 0;
@@ -4450,6 +4574,44 @@ test "parseSurfaceRequest: rejects malformed usage, edge, size, pid, handle, and
     try testing.expectError(error.ControlCharForbidden, parseSurfaceRequest(a, ctrl_req));
 }
 
+test "surface producer handoff resets resize and drag state only on PID change" {
+    const old_handle: os.HANDLE = @ptrFromInt(0x1000);
+    const new_handle: os.HANDLE = @ptrFromInt(0x2000);
+    var chrome: SlotChrome = .{
+        .edge = .right,
+        .surface_handle = old_handle,
+        .surface_pid = 7,
+        .surface_last_req_w = 800,
+        .surface_last_req_h = 600,
+        .surface_dragging = true,
+        .surface_bound = true,
+    };
+
+    commitSurfaceProducer(&chrome, 7, new_handle);
+    try testing.expectEqual(new_handle, chrome.surface_handle.?);
+    try testing.expectEqual(@as(u32, 800), chrome.surface_last_req_w);
+    try testing.expectEqual(@as(u32, 600), chrome.surface_last_req_h);
+    try testing.expect(chrome.surface_dragging);
+
+    // Different processes can publish the same numeric handle.
+    commitSurfaceProducer(&chrome, 8, new_handle);
+    try testing.expectEqual(@as(u32, 8), chrome.surface_pid);
+    try testing.expectEqual(new_handle, chrome.surface_handle.?);
+    try testing.expectEqual(@as(u32, 0), chrome.surface_last_req_w);
+    try testing.expectEqual(@as(u32, 0), chrome.surface_last_req_h);
+    try testing.expect(!chrome.surface_dragging);
+    try testing.expect(chrome.surface_bound);
+}
+
+test "surface key messages encode action, decimal VK and modifier mask" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("KEY|down|65|0\n", try formatSurfaceKey(&buf, .down, 65, false, false, false));
+    try testing.expectEqualStrings("KEY|up|65|1\n", try formatSurfaceKey(&buf, .up, 65, true, false, false));
+    try testing.expectEqualStrings("KEY|down|66|2\n", try formatSurfaceKey(&buf, .down, 66, false, true, false));
+    try testing.expectEqualStrings("KEY|up|66|4\n", try formatSurfaceKey(&buf, .up, 66, false, false, true));
+    try testing.expectEqualStrings("KEY|down|255|7\n", try formatSurfaceKey(&buf, .down, 255, true, true, true));
+}
+
 test "buildSurfaceFrameXaml: creates SlotSurfaceHost without Background and escapes captions" {
     const a = testing.allocator;
     const edges = [_]Edge{ .right, .bottom };
@@ -4459,8 +4621,8 @@ test "buildSurfaceFrameXaml: creates SlotSurfaceHost without Background and esca
         defer a.free(x);
 
         const host_start = std.mem.indexOf(u8, x, "<Grid x:Name=\"SlotSurfaceHost\"") orelse return error.TestUnexpectedResult;
-        const host_end = std.mem.indexOfPos(u8, x, host_start, "/>") orelse return error.TestUnexpectedResult;
-        const host_tag = x[host_start .. host_end + 2];
+        const host_end = std.mem.indexOfPos(u8, x, host_start, ">") orelse return error.TestUnexpectedResult;
+        const host_tag = x[host_start..host_end];
         try testing.expect(std.mem.indexOf(u8, host_tag, "AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\"") != null);
         try testing.expect(std.mem.indexOf(u8, host_tag, "Background") == null);
         // SwapChainPanel is activated via RoActivateInstance rather than XamlReader.Load.
@@ -4470,13 +4632,14 @@ test "buildSurfaceFrameXaml: creates SlotSurfaceHost without Background and esca
         try testing.expect(std.mem.indexOf(u8, x, thickness) != null);
 
         if (cap != null and cap.?.len > 0) {
-            try testing.expect(std.mem.indexOf(u8, x, "Text=\"Keysynth &lt;A&amp;B&gt;\"") != null);
+            try testing.expect(std.mem.indexOf(u8, x, "Content=\"Keysynth &lt;A&amp;B&gt;\"") != null);
             try testing.expect(std.mem.indexOf(u8, x, "Padding=\"10,6,36,6\"") != null);
-            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, x, "</Grid>"));
         } else {
-            try testing.expect(std.mem.indexOf(u8, x, "<TextBlock") == null);
-            try testing.expectEqual(@as(usize, 0), std.mem.count(u8, x, "</Grid>"));
+            try testing.expect(std.mem.indexOf(u8, x, "Visibility=\"Collapsed\"") != null);
         }
+        try testing.expect(std.mem.indexOf(u8, x, "<Button x:Name=\"SlotSurfaceFocus\"") != null);
+        try testing.expect(std.mem.indexOf(u8, x, "IsTabStop=\"True\" IsHitTestVisible=\"False\"") != null);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, x, "</Grid>"));
         try testing.expectEqual(std.mem.count(u8, x, "<Border "), std.mem.count(u8, x, "</Border>"));
     };
 }

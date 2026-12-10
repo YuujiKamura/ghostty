@@ -147,6 +147,33 @@ pub const IDXGIKeyedMutex = extern struct {
     }
 };
 
+test "keyed mutex timeout and abandoned producer guard a shared frame handoff" {
+    const Stub = extern struct {
+        mutex: IDXGIKeyedMutex,
+        result: HRESULT,
+
+        fn acquire(raw: *anyopaque, _: u64, _: DWORD) callconv(.winapi) HRESULT {
+            const mutex: *IDXGIKeyedMutex = @ptrCast(@alignCast(raw));
+            const self: *@This() = @fieldParentPtr("mutex", mutex);
+            return self.result;
+        }
+    };
+    const vtable: IDXGIKeyedMutex.VTable = .{
+        .QueryInterface = undefined,
+        .AddRef = undefined,
+        .Release = undefined,
+        ._pad = undefined,
+        .AcquireSync = Stub.acquire,
+        .ReleaseSync = undefined,
+    };
+    var stub: Stub = .{ .mutex = .{ .lpVtbl = &vtable }, .result = 0 };
+    try stub.mutex.acquireSync(0, 50);
+    stub.result = WAIT_TIMEOUT_HR;
+    try std.testing.expectError(error.KeyedMutexTimeout, stub.mutex.acquireSync(0, 50));
+    stub.result = WAIT_ABANDONED_HR;
+    try std.testing.expectError(error.KeyedMutexTimeout, stub.mutex.acquireSync(0, 50));
+}
+
 pub const ID3D11Texture2D = extern struct {
     pub const IID = GUID{
         .Data1 = 0x6f15aaf2,

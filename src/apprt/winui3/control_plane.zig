@@ -1290,9 +1290,9 @@ pub const ControlPlane = struct {
     }
 
     /// Handle `SET_TAB_SURFACE|<tab>|<edge>|<size>|<pid>|<handle_hex>[|<caption_b64>]`.
-    /// Duplicates the sender's DirectComposition surface handle synchronously on the
-    /// pipe thread so the caller can close its handle once OK is returned, queues
-    /// the update, and posts `WM_APP_CONTROL_ACTION(drain_tab_slots)`.
+    /// Queues a borrowed DXGI shared texture handle and posts
+    /// `WM_APP_CONTROL_ACTION(drain_tab_slots)`. The producer must keep
+    /// the texture alive until the UI thread has consumed the update.
     fn handleSetTabSurface(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
         var parsed = tab_slot.parseSurfaceRequest(self.allocator, req) catch |err| {
             return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";

@@ -148,3 +148,26 @@ If the installed Deckpilot predates the `web` command, run the smoke suite
 with `--deckpilot PATH` pointing to a CDP-capable build. The CDP test checks
 that command before opening the fixture and reports the selected executable
 when the command is unavailable.
+
+## External surface producer handoff and keyboard input
+
+`SET_TAB_SURFACE|<tab>|<edge>|<size>|<pid>|<handle_hex>[|<caption_b64>]`
+queues a legacy DXGI shared BGRA8 texture handle. Keep the texture alive
+while Ghostty opens and copies it on the UI thread. The reply acknowledges
+the queued request. Republishing to the same slot retains the XAML host
+and the current focus. After a frame from a new PID presents, Ghostty
+resets its drag state and sends the current physical size to the new PID.
+Send the current caption with each publish to keep it visible.
+
+Listen on `\\.\pipe\ghostty-surface-evt-<pid>` for one newline-terminated
+record per connection. A click inside the drawn frame gives the surface
+keyboard focus. It receives `KEY|down|<vk>|<mods>` and
+`KEY|up|<vk>|<mods>`, with decimal virtual key codes and modifier bits
+0 for Shift, 1 for Ctrl and 2 for Alt. Clicking the terminal restores its
+normal keyboard routing. The existing worker sends key, pointer and
+resize records independently of the WinUI thread.
+
+The slot focuses a control inside its Grid, which receives the routed
+preview key events. During Island teardown, release the panel's native
+interface and let the panel release its swap-chain reference.
+`SetSwapChain(null)` can fault once the Island is closing.

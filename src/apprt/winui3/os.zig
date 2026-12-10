@@ -382,6 +382,7 @@ pub extern "user32" fn GetKeyboardLayout(idThread: DWORD) callconv(.winapi) usiz
 
 // --- kernel32 extern declarations ---
 pub extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
+pub extern "kernel32" fn WaitNamedPipeA(name: [*:0]const u8, timeout_ms: DWORD) callconv(.winapi) BOOL;
 pub extern "kernel32" fn SetLastError(dwErrCode: DWORD) callconv(.winapi) void;
 pub extern "kernel32" fn ExitProcess(uExitCode: UINT) callconv(.winapi) noreturn;
 pub extern "kernel32" fn GetModuleHandleW(lpModuleName: ?LPCWSTR) callconv(.winapi) ?HINSTANCE;
