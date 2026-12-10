@@ -385,6 +385,9 @@ pub const ControlPlane = struct {
         if (std.mem.startsWith(u8, req, "SET_TAB_WEB|")) {
             return self.handleSetTabWeb(req, allocator);
         }
+        if (std.mem.startsWith(u8, req, "SET_TAB_SURFACE|")) {
+            return self.handleSetTabSurface(req, allocator);
+        }
         const cdp_request = std.mem.trimRight(u8, req, "\r\n");
         var cdp_fields = std.mem.splitScalar(u8, cdp_request, '|');
         const cdp_command = cdp_fields.next().?;
@@ -411,7 +414,7 @@ pub const ControlPlane = struct {
         if (std.mem.eql(u8, cmd, "CAPABILITIES")) {
             return std.fmt.allocPrint(
                 allocator,
-                "OK|{s}|CAPABILITIES|transport=polling|reads=STATE,CAPTURE_PANE,TAIL,HISTORY,WAIT_FOR,PANE_PID,CURSOR_POS,PANE_TITLE,LIST_TABS|writes=INPUT,RAW_INPUT,PASTE,SEND_KEYS,ACK_POLL|control=NEW_TAB,CLOSE_TAB,SWITCH_TAB,FOCUS,SET_TAB_ACCENT,SET_TAB_SLOT,SET_TAB_IMAGE,SET_TAB_WEB,FOCUS_TAB_WEB,SET_TAB_LABEL,WEB_CDP,WEB_CDP_RESULT|features=input_tab_routing,tab_slots,tab_images,tab_web,tab_web_focus,tab_labels,tab_web_cdp{s}\n",
+                "OK|{s}|CAPABILITIES|transport=polling|reads=STATE,CAPTURE_PANE,TAIL,HISTORY,WAIT_FOR,PANE_PID,CURSOR_POS,PANE_TITLE,LIST_TABS|writes=INPUT,RAW_INPUT,PASTE,SEND_KEYS,ACK_POLL|control=NEW_TAB,CLOSE_TAB,SWITCH_TAB,FOCUS,SET_TAB_ACCENT,SET_TAB_SLOT,SET_TAB_IMAGE,SET_TAB_WEB,SET_TAB_SURFACE,FOCUS_TAB_WEB,SET_TAB_LABEL,WEB_CDP,WEB_CDP_RESULT|features=input_tab_routing,tab_slots,tab_images,tab_web,tab_surfaces,tab_web_focus,tab_labels,tab_web_cdp{s}\n",
                 .{ self.session_name orelse "ghostty", if (self.list_tab_ids_fn != null) ",display_tab_ids" else "" },
             ) catch "ERR|oom\n";
         }
@@ -1271,6 +1274,70 @@ pub const ControlPlane = struct {
             return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
         };
         parsed.web = null; // Ownership transferred to pending_slot_updates.
+
+        _ = postMessageWarn(
+            self.hwnd,
+            os.WM_APP_CONTROL_ACTION,
+            @intFromEnum(Action.drain_tab_slots),
+            0,
+            "WM_APP_CONTROL_ACTION",
+        );
+        return std.fmt.allocPrint(
+            allocator,
+            "OK|tab_id=t_{d:0>3}|edge={s}|kind={s}\n",
+            .{ tab_id, parsed.edge.name(), kind_name },
+        ) catch return "ERR|oom\n";
+    }
+
+    /// Handle `SET_TAB_SURFACE|<tab>|<edge>|<size>|<pid>|<handle_hex>[|<caption_b64>]`.
+    /// Duplicates the sender's DirectComposition surface handle synchronously on the
+    /// pipe thread so the caller can close its handle once OK is returned, queues
+    /// the update, and posts `WM_APP_CONTROL_ACTION(drain_tab_slots)`.
+    fn handleSetTabSurface(self: *ControlPlane, req: []const u8, allocator: Allocator) []const u8 {
+        var parsed = tab_slot.parseSurfaceRequest(self.allocator, req) catch |err| {
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
+        errdefer parsed.deinit(self.allocator);
+
+        const tab_id: u64 = self.resolveTabId(parsed.tab_selector, allocator) catch |err| {
+            parsed.deinit(self.allocator);
+            const msg: []const u8 = switch (err) {
+                error.InvalidTabId => "ERR|invalid_tab_id\n",
+                error.InvalidTabIndex => "ERR|invalid_tab_index\n",
+                error.TabIdsUnavailable => "ERR|tab_ids_unavailable\n",
+                error.NotInitialized => "ERR|not_initialized\n",
+                error.TabNotFound => "ERR|tab_not_found\n",
+                error.OutOfMemory => "ERR|oom\n",
+            };
+            return allocator.dupe(u8, msg) catch return "ERR|oom\n";
+        };
+
+        var payload: tab_slot.Payload = if (parsed.surface) |*s| blk: {
+            const dup_handle = tab_slot.duplicateSurfaceHandle(s.pid, s.remote_handle) catch |err| {
+                parsed.deinit(self.allocator);
+                return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+            };
+            const cap = s.caption_utf8;
+            s.caption_utf8 = null;
+            break :blk .{ .surface = .{
+                .handle = dup_handle,
+                .pid = s.pid,
+                .caption_utf8 = cap,
+            } };
+        } else .clear;
+        parsed.surface = null;
+
+        const kind_name = payload.kindName();
+        self.pending_slot_updates.upsert(
+            self.allocator,
+            tab_id,
+            parsed.edge,
+            parsed.size,
+            payload,
+        ) catch |err| {
+            payload.deinit(self.allocator);
+            return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
+        };
 
         _ = postMessageWarn(
             self.hwnd,

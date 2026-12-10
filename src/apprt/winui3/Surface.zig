@@ -649,13 +649,13 @@ pub fn Surface(comptime App: type) type {
             return self.slots.outer_grid orelse self.surface_grid orelse self.swap_chain_panel;
         }
 
-        /// Update or clear a dynamic vector/image slot on the UI STA thread.
+        /// Update or clear a dynamic vector/image/web/surface slot on the UI STA thread.
         pub fn applySlotUpdate(
             self: *Self,
             xaml_reader: *com.IXamlReaderStatics,
             edge: tab_slot.Edge,
             size: tab_slot.SizeSpec,
-            payload: tab_slot.Payload,
+            payload: *tab_slot.Payload,
             avail_w_dip: f64,
             avail_h_dip: f64,
         ) !void {

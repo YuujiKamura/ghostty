@@ -392,6 +392,19 @@ pub extern "kernel32" fn SetUnhandledExceptionFilter(lpTopLevelExceptionFilter: 
 pub extern "kernel32" fn FlushFileBuffers(hFile: std.os.windows.HANDLE) callconv(.winapi) c_int;
 pub extern "kernel32" fn FreeConsole() callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) DWORD;
+pub const PROCESS_DUP_HANDLE: DWORD = 0x0040;
+pub const DUPLICATE_SAME_ACCESS: DWORD = 0x00000002;
+pub extern "kernel32" fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+pub extern "kernel32" fn DuplicateHandle(
+    hSourceProcessHandle: HANDLE,
+    hSourceHandle: HANDLE,
+    hTargetProcessHandle: HANDLE,
+    lpTargetHandle: *?HANDLE,
+    dwDesiredAccess: DWORD,
+    bInheritHandle: BOOL,
+    dwOptions: DWORD,
+) callconv(.winapi) BOOL;
 
 pub const MODULEENTRY32W = extern struct {
     dwSize: DWORD,

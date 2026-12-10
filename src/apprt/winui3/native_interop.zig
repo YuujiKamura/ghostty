@@ -21,7 +21,7 @@ pub const ISwapChainPanelNative2 = extern struct {
         AddRef: *const fn (*anyopaque) callconv(.winapi) u32,
         Release: *const fn (*anyopaque) callconv(.winapi) u32,
         SetSwapChain: *const fn (*anyopaque, ?*anyopaque) callconv(.winapi) HRESULT,
-        SetSwapChainHandle: *const fn (*anyopaque, os.HANDLE) callconv(.winapi) HRESULT,
+        SetSwapChainHandle: *const fn (*anyopaque, ?os.HANDLE) callconv(.winapi) HRESULT,
     };
     pub fn queryInterface(self: *@This(), comptime T: type) WinRTError!*T {
         return com.comQueryInterface(self, T);
@@ -32,7 +32,7 @@ pub const ISwapChainPanelNative2 = extern struct {
     pub fn setSwapChain(self: *ISwapChainPanelNative2, sc: ?*anyopaque) WinRTError!void {
         try hrCheck(self.lpVtbl.SetSwapChain(self, sc));
     }
-    pub fn setSwapChainHandle(self: *ISwapChainPanelNative2, h: os.HANDLE) WinRTError!void {
+    pub fn setSwapChainHandle(self: *ISwapChainPanelNative2, h: ?os.HANDLE) WinRTError!void {
         try hrCheck(self.lpVtbl.SetSwapChainHandle(self, h));
     }
 };

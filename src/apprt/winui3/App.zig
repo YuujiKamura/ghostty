@@ -2836,7 +2836,7 @@ pub fn drainTabSlots(self: *App) void {
             log.warn("drainTabSlots: ensureXamlReader failed err={}", .{err});
             continue;
         };
-        surface.applySlotUpdate(xr, entry.edge, entry.size, entry.payload, bounds.w, bounds.h) catch |err| {
+        surface.applySlotUpdate(xr, entry.edge, entry.size, &entry.payload, bounds.w, bounds.h) catch |err| {
             log.warn("drainTabSlots: applySlotUpdate failed tab_id=t_{d:0>3} edge={s} kind={s} err={}", .{
                 entry.tab_id,
                 entry.edge.name(),
@@ -2861,6 +2861,11 @@ pub fn drainTabSlots(self: *App) void {
                 entry.tab_id,
                 entry.edge.name(),
                 w.url_utf8,
+            }),
+            .surface => |s| log.info("drainTabSlots: applied tab_id=t_{d:0>3} edge={s} kind=surface pid={d}", .{
+                entry.tab_id,
+                entry.edge.name(),
+                s.pid,
             }),
             .clear => {},
         }

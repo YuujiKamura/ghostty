@@ -13,6 +13,8 @@ const com = @import("com.zig");
 const gen = @import("com_generated.zig");
 const winrt = @import("winrt.zig");
 const com_native = @import("com_native.zig");
+const native_interop = @import("native_interop.zig");
+const os = @import("os.zig");
 
 const log = std.log.scoped(.winui3_tab_slot);
 
@@ -540,11 +542,30 @@ pub const WebPayload = struct {
     }
 };
 
+pub const SurfacePayload = struct {
+    /// Duplicated DirectComposition surface handle owned by this process.
+    /// Set to `null` once ownership is transferred to `SlotChrome`.
+    handle: ?os.HANDLE,
+    /// Source process ID (for logging / diagnostics).
+    pid: u32,
+    caption_utf8: ?[]u8 = null,
+
+    pub fn deinit(self: *SurfacePayload, allocator: Allocator) void {
+        if (self.handle) |h| {
+            std.os.windows.CloseHandle(h);
+            self.handle = null;
+        }
+        if (self.caption_utf8) |c| allocator.free(c);
+        self.* = undefined;
+    }
+};
+
 pub const Payload = union(enum) {
     clear,
     xaml: []u8,
     image: ImagePayload,
     web: WebPayload,
+    surface: SurfacePayload,
 
     pub fn deinit(self: *Payload, allocator: Allocator) void {
         switch (self.*) {
@@ -552,13 +573,14 @@ pub const Payload = union(enum) {
             .xaml => |buf| allocator.free(buf),
             .image => |*img| img.deinit(allocator),
             .web => |*w| w.deinit(allocator),
+            .surface => |*s| s.deinit(allocator),
         }
         self.* = .clear;
     }
 
     pub fn maxRatio(self: Payload) f64 {
         return switch (self) {
-            .image, .web => MAX_IMAGE_RATIO,
+            .image, .web, .surface => MAX_IMAGE_RATIO,
             .xaml, .clear => MAX_RATIO,
         };
     }
@@ -569,6 +591,7 @@ pub const Payload = union(enum) {
             .xaml => "xaml",
             .image => "image",
             .web => "web",
+            .surface => "surface",
         };
     }
 };
@@ -1404,6 +1427,204 @@ pub fn buildWebFrameXaml(
     return try out.toOwnedSlice(allocator);
 }
 
+// ---------------------------------------------------------------------------
+// External DirectComposition surface (`SET_TAB_SURFACE`)
+// ---------------------------------------------------------------------------
+
+pub const SURFACE_AUTOMATION_ID = "TabSlotSurface";
+
+pub const ParseSurfaceError = error{
+    InvalidSurfaceUsage,
+    InvalidEdge,
+    InvalidSize,
+    InvalidPid,
+    InvalidHandle,
+    InvalidBase64,
+    InvalidUtf8,
+    NullByte,
+    ControlCharForbidden,
+    CaptionTooLarge,
+    OutOfMemory,
+};
+
+pub const DuplicateHandleError = error{
+    InvalidPid,
+    InvalidHandle,
+    OpenProcessFailed,
+    DuplicateHandleFailed,
+};
+
+pub const ParsedSurfaceParams = struct {
+    pid: u32,
+    remote_handle: usize,
+    caption_utf8: ?[]u8 = null,
+
+    pub fn deinit(self: *ParsedSurfaceParams, allocator: Allocator) void {
+        if (self.caption_utf8) |c| allocator.free(c);
+        self.* = undefined;
+    }
+};
+
+pub const ParsedSurfaceRequest = struct {
+    tab_selector: []const u8,
+    edge: Edge,
+    size: SizeSpec,
+    /// `null` when clearing the slot (`clear` or `size == 0`).
+    surface: ?ParsedSurfaceParams,
+
+    pub fn deinit(self: *ParsedSurfaceRequest, allocator: Allocator) void {
+        if (self.surface) |*s| {
+            s.deinit(allocator);
+            self.surface = null;
+        }
+    }
+};
+
+/// Parse `SET_TAB_SURFACE|<tab>|<edge>|<size>|<pid>|<handle_hex>[|<caption_b64>]`
+/// or `SET_TAB_SURFACE|<tab>|<edge>|<size>|clear`.
+pub fn parseSurfaceRequest(allocator: Allocator, req: []const u8) ParseSurfaceError!ParsedSurfaceRequest {
+    var it = std.mem.splitScalar(u8, req, '|');
+    const cmd = it.next() orelse return error.InvalidSurfaceUsage;
+    if (!std.mem.eql(u8, cmd, "SET_TAB_SURFACE")) return error.InvalidSurfaceUsage;
+
+    const tab_sel = std.mem.trim(u8, it.next() orelse return error.InvalidSurfaceUsage, " \t\r\n");
+    if (tab_sel.len == 0) return error.InvalidSurfaceUsage;
+
+    const edge_raw = it.next() orelse return error.InvalidSurfaceUsage;
+    const size_raw = it.next() orelse return error.InvalidSurfaceUsage;
+    const pid_raw = std.mem.trim(u8, it.next() orelse return error.InvalidSurfaceUsage, " \t\r\n");
+    const handle_raw_opt = it.next();
+    const caption_raw_opt = it.next();
+    if (it.next() != null) return error.InvalidSurfaceUsage;
+
+    const edge = Edge.parse(edge_raw) orelse return error.InvalidEdge;
+    const size = SizeSpec.parse(size_raw) orelse return error.InvalidSize;
+
+    if (std.ascii.eqlIgnoreCase(pid_raw, "clear") or
+        std.ascii.eqlIgnoreCase(pid_raw, "none") or
+        (size == .px and size.px == 0))
+    {
+        return .{ .tab_selector = tab_sel, .edge = edge, .size = .{ .px = 0 }, .surface = null };
+    }
+
+    const pid = std.fmt.parseInt(u32, pid_raw, 10) catch return error.InvalidPid;
+    if (pid == 0) return error.InvalidPid;
+
+    const handle_raw = std.mem.trim(u8, handle_raw_opt orelse return error.InvalidSurfaceUsage, " \t\r\n");
+    const hex_str = if (handle_raw.len >= 2 and handle_raw[0] == '0' and (handle_raw[1] == 'x' or handle_raw[1] == 'X'))
+        handle_raw[2..]
+    else
+        handle_raw;
+    if (hex_str.len == 0) return error.InvalidHandle;
+    const remote_handle = std.fmt.parseInt(usize, hex_str, 16) catch return error.InvalidHandle;
+    if (remote_handle == 0) return error.InvalidHandle;
+
+    const caption: ?[]u8 = if (caption_raw_opt) |raw|
+        decodeWebCaption(allocator, raw) catch |err| switch (err) {
+            error.CaptionTooLarge => return error.CaptionTooLarge,
+            error.InvalidBase64 => return error.InvalidBase64,
+            error.NullByte => return error.NullByte,
+            error.InvalidUtf8 => return error.InvalidUtf8,
+            error.ControlCharForbidden => return error.ControlCharForbidden,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSurfaceUsage,
+        }
+    else
+        null;
+
+    return .{
+        .tab_selector = tab_sel,
+        .edge = edge,
+        .size = size,
+        .surface = .{
+            .pid = pid,
+            .remote_handle = remote_handle,
+            .caption_utf8 = caption,
+        },
+    };
+}
+
+/// Duplicate a DirectComposition surface handle from process `pid` into the
+/// current Ghostty process synchronously. Caller owns the returned handle.
+pub fn duplicateSurfaceHandle(pid: u32, remote_handle_val: usize) DuplicateHandleError!os.HANDLE {
+    if (pid == 0) return error.InvalidPid;
+    if (remote_handle_val == 0) return error.InvalidHandle;
+
+    const is_self = (pid == os.GetCurrentProcessId());
+    const src_proc = if (is_self)
+        os.GetCurrentProcess()
+    else
+        os.OpenProcess(os.PROCESS_DUP_HANDLE, 0, pid) orelse return error.OpenProcessFailed;
+    defer if (!is_self) std.os.windows.CloseHandle(src_proc);
+
+    const src_handle: os.HANDLE = @ptrFromInt(remote_handle_val);
+    var dup_handle: ?os.HANDLE = null;
+    const ok = os.DuplicateHandle(
+        src_proc,
+        src_handle,
+        os.GetCurrentProcess(),
+        &dup_handle,
+        0,
+        0,
+        os.DUPLICATE_SAME_ACCESS,
+    );
+    if (ok == 0) return error.DuplicateHandleFailed;
+    return dup_handle orelse return error.DuplicateHandleFailed;
+}
+
+/// Build the trusted dark-frame XAML for an external DirectComposition surface
+/// (`SET_TAB_SURFACE`). `SwapChainPanel` MUST NOT have a `Background` attribute
+/// because setting a XAML brush on `SwapChainPanel` occludes or breaks
+/// `ISwapChainPanelNative2::SetSwapChainHandle` composition output.
+pub fn buildSurfaceFrameXaml(
+    allocator: Allocator,
+    edge: Edge,
+    caption_utf8: ?[]const u8,
+) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8){};
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(
+        allocator,
+        "<Border xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" " ++
+            "xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" " ++
+            "Background=\"#11141C\" BorderBrush=\"#2A3142\" BorderThickness=\"",
+    );
+    try out.appendSlice(allocator, switch (edge) {
+        .right => "1,0,0,0",
+        .bottom => "0,1,0,0",
+    });
+    try out.appendSlice(allocator, "\" Padding=\"10\">");
+
+    const has_caption = if (caption_utf8) |c| std.mem.trim(u8, c, " \t").len > 0 else false;
+    if (has_caption) {
+        try out.appendSlice(
+            allocator,
+            "<Grid RowSpacing=\"8\">" ++
+                "<Grid.RowDefinitions><RowDefinition Height=\"Auto\"/><RowDefinition Height=\"*\"/></Grid.RowDefinitions>" ++
+                "<Border Grid.Row=\"0\" Background=\"#181D2B\" BorderBrush=\"#2A3347\" BorderThickness=\"1\" CornerRadius=\"6\" Padding=\"10,6,36,6\">" ++
+                "<TextBlock FontSize=\"12\" FontWeight=\"SemiBold\" Foreground=\"#E2E8F0\" TextTrimming=\"CharacterEllipsis\" Text=\"",
+        );
+        try appendXmlEscaped(allocator, &out, std.mem.trim(u8, caption_utf8.?, " \t"));
+        try out.appendSlice(
+            allocator,
+            "\"/></Border>" ++
+                "<SwapChainPanel x:Name=\"SlotSwapChainPanel\" Grid.Row=\"1\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
+                "HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Stretch\"/>" ++
+                "</Grid>",
+        );
+    } else {
+        try out.appendSlice(
+            allocator,
+            "<SwapChainPanel x:Name=\"SlotSwapChainPanel\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
+                "HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Stretch\"/>",
+        );
+    }
+
+    try out.appendSlice(allocator, "</Border>");
+    return try out.toOwnedSlice(allocator);
+}
+
 pub fn errorWireMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.InvalidUsage => "ERR|usage: SET_TAB_SLOT|<tab>|<edge>|<size>|<b64_xaml|clear>\n",
@@ -1439,6 +1660,11 @@ pub fn errorWireMessage(err: anyerror) []const u8 {
         error.UrlSchemeNotAllowed => "ERR|url_scheme_not_allowed\n",
         error.InvalidUrl => "ERR|invalid_url\n",
         error.WebView2RuntimeMissing => "ERR|webview2_runtime_missing\n",
+        error.InvalidSurfaceUsage => "ERR|usage: SET_TAB_SURFACE|<tab>|<edge>|<size>|<pid>|<handle_hex>[|<caption_b64>]\n",
+        error.InvalidPid => "ERR|invalid_pid\n",
+        error.InvalidHandle => "ERR|invalid_handle\n",
+        error.OpenProcessFailed => "ERR|open_process_failed\n",
+        error.DuplicateHandleFailed => "ERR|duplicate_handle_failed\n",
         error.InvalidLabelUsage => "ERR|usage: SET_TAB_LABEL|<tab>|<label_b64|clear>\n",
         error.EmptyLabel => "ERR|empty_label\n",
         error.LabelTooLarge => "ERR|label_too_large\n",
@@ -1704,6 +1930,12 @@ pub const SlotChrome = struct {
     web_cdp_view: ?*@import("web_cdp_winrt.zig").IWebView2 = null,
     /// The WebView2 had keyboard focus last (GotFocus without a LostFocus).
     web_focused: bool = false,
+    /// External DirectComposition surface shown on this edge (`SET_TAB_SURFACE`).
+    surface_panel: ?*winrt.IInspectable = null,
+    surface_native2: ?*native_interop.ISwapChainPanelNative2 = null,
+    surface_handle: ?os.HANDLE = null,
+    surface_loaded_token: gen.EventRegistrationToken = 0,
+    surface_bound: bool = false,
 
     fn releaseWeb(self: *SlotChrome) void {
         if (self.web_cdp_view) |view| view.release();
@@ -1713,8 +1945,37 @@ pub const SlotChrome = struct {
         self.web_focused = false;
     }
 
+    fn releaseSurface(self: *SlotChrome) void {
+        if (self.surface_panel) |panel| {
+            if (self.surface_loaded_token != 0) {
+                if (panel.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    fe.RemoveLoaded(self.surface_loaded_token) catch {};
+                } else |_| {}
+                self.surface_loaded_token = 0;
+            }
+        } else {
+            self.surface_loaded_token = 0;
+        }
+        if (self.surface_native2) |native2| {
+            native2.setSwapChainHandle(null) catch {};
+            native2.release();
+            self.surface_native2 = null;
+        }
+        if (self.surface_panel) |panel| {
+            _ = panel.release();
+            self.surface_panel = null;
+        }
+        if (self.surface_handle) |h| {
+            std.os.windows.CloseHandle(h);
+            self.surface_handle = null;
+        }
+        self.surface_bound = false;
+    }
+
     fn deinit(self: *SlotChrome) void {
         self.releaseWeb();
+        self.releaseSurface();
         if (self.splitter_panel) |p| p.release();
         if (self.close_panel) |p| p.release();
         if (self.splitter) |s| _ = s.release();
@@ -1739,6 +2000,18 @@ fn onWebGotFocus(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
 fn onWebLostFocus(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
     chrome.web_focused = false;
     log.info("tab_slot: web preview edge={s} lost keyboard focus", .{chrome.edge.name()});
+}
+
+fn onSurfaceLoaded(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    if (chrome.surface_bound) return;
+    const native2 = chrome.surface_native2 orelse return;
+    const handle = chrome.surface_handle orelse return;
+    native2.setSwapChainHandle(handle) catch |err| {
+        log.warn("tab_slot: surface Loaded SetSwapChainHandle failed edge={s} err={}", .{ chrome.edge.name(), err });
+        return;
+    };
+    chrome.surface_bound = true;
+    log.info("tab_slot: surface bound on Loaded edge={s}", .{chrome.edge.name()});
 }
 
 fn makeBrush(color: gen.Color) ?*gen.ISolidColorBrush {
@@ -2071,14 +2344,14 @@ pub const SurfaceSlots = struct {
         return self;
     }
 
-    /// Apply a validated XAML or local image payload (or clear) on the UI STA thread.
+    /// Apply a validated XAML, image, web, or external surface payload (or clear) on the UI STA thread.
     pub fn applyUpdate(
         self: *SurfaceSlots,
         alloc: Allocator,
         xaml_reader: *com.IXamlReaderStatics,
         edge: Edge,
         size: SizeSpec,
-        payload: Payload,
+        payload: *Payload,
         avail_w_dip: f64,
         avail_h_dip: f64,
     ) !void {
@@ -2088,7 +2361,7 @@ pub const SurfaceSlots = struct {
             .bottom => self.bottom_slot orelse return,
         };
 
-        if (payload == .clear) {
+        if (payload.* == .clear) {
             self.clearSlot(edge);
             return;
         }
@@ -2096,12 +2369,13 @@ pub const SurfaceSlots = struct {
         self.ensureChrome(alloc, xaml_reader, edge);
         // Whatever was shown before is replaced below.
         self.chromeFor(edge).releaseWeb();
+        self.chromeFor(edge).releaseSurface();
         // A size the user picked by dragging the splitter wins over the
         // requested size, and may use up to USER_MAX_RATIO of the window.
         const user_extent = self.chromeFor(edge).user_extent;
         const eff_size: SizeSpec = if (user_extent) |e| .{ .px = @intFromFloat(@max(1.0, e)) } else size;
 
-        switch (payload) {
+        switch (payload.*) {
             .clear => unreachable,
             .xaml => |xaml_utf8| {
                 // Load XAML first: if XamlReader.Load rejects the markup, leave any
@@ -2136,6 +2410,58 @@ pub const SurfaceSlots = struct {
                 const web_size = resolveWebSlotSize(eff_size, edge, avail_w_dip, avail_h_dip, ratio);
                 try self.attachVisual(slot_insp, loaded, null, edge, web_size, ratio, true, avail_w_dip, avail_h_dip);
                 self.trackWebView(loaded, edge);
+            },
+            .surface => |*surf| {
+                const handle = surf.handle orelse return error.InvalidHandle;
+                const frame_xaml = try buildSurfaceFrameXaml(alloc, edge, surf.caption_utf8);
+                defer alloc.free(frame_xaml);
+                const loaded = try loadTrustedXaml(alloc, xaml_reader, frame_xaml);
+                defer _ = loaded.release();
+
+                const frame_fe = try loaded.queryInterface(com.IFrameworkElement);
+                defer frame_fe.release();
+                const panel_name = try winrt.hstring("SlotSwapChainPanel");
+                defer winrt.deleteHString(panel_name);
+                const panel_gen = try frame_fe.FindName(panel_name);
+                var owned_panel: ?*winrt.IInspectable = @ptrCast(@alignCast(panel_gen));
+                errdefer if (owned_panel) |p| {
+                    _ = p.release();
+                };
+
+                var owned_native2: ?*native_interop.ISwapChainPanelNative2 = try owned_panel.?.queryInterface(native_interop.ISwapChainPanelNative2);
+                errdefer if (owned_native2) |n| n.release();
+
+                const chrome = self.chromeFor(edge);
+                const panel_fe = try owned_panel.?.queryInterface(com.IFrameworkElement);
+                defer panel_fe.release();
+
+                const loaded_delegate = try ChromeRoutedDelegate.createWithIid(
+                    std.heap.page_allocator,
+                    chrome,
+                    &onSurfaceLoaded,
+                    &com.IID_RoutedEventHandler,
+                );
+                defer loaded_delegate.release();
+                const loaded_token = try panel_fe.AddLoaded(loaded_delegate.comPtr());
+
+                // Transfer ownership of COM interfaces and the duplicated handle
+                // to `chrome` before attaching so a synchronous Loaded callback
+                // sees valid state and `payload.deinit()` will not double-close.
+                chrome.surface_panel = owned_panel;
+                chrome.surface_native2 = owned_native2;
+                chrome.surface_handle = handle;
+                chrome.surface_loaded_token = loaded_token;
+                chrome.surface_bound = false;
+                owned_panel = null;
+                owned_native2 = null;
+                surf.handle = null;
+
+                const ratio = if (user_extent != null) USER_MAX_RATIO else MAX_IMAGE_RATIO;
+                const surf_size = resolveWebSlotSize(eff_size, edge, avail_w_dip, avail_h_dip, ratio);
+                self.attachVisual(slot_insp, loaded, null, edge, surf_size, ratio, false, avail_w_dip, avail_h_dip) catch |err| {
+                    chrome.releaseSurface();
+                    return err;
+                };
             },
         }
     }
@@ -2289,6 +2615,7 @@ pub const SurfaceSlots = struct {
             .bottom => self.bottom_slot,
         } orelse return;
         self.chromeFor(edge).releaseWeb();
+        self.chromeFor(edge).releaseSurface();
 
         clearPanelChildren(slot_insp);
         enforceReadOnly(slot_insp);
@@ -3434,4 +3761,144 @@ test "webFocusEdge: every has-web x focused combination" {
         n += 1;
     };
     try testing.expectEqual(@as(usize, 16), n);
+}
+
+// ---------------------------------------------------------------------------
+// External DirectComposition surface (`SET_TAB_SURFACE`) tests
+// ---------------------------------------------------------------------------
+
+test "parseSurfaceRequest: valid handles, optional caption, and clear variants" {
+    const a = testing.allocator;
+    const enc = std.base64.standard.Encoder;
+
+    var cap_b64: [64]u8 = undefined;
+    const cap_text = "Keysynth <Live> & \"UI\"";
+    const cap_enc = enc.encode(&cap_b64, cap_text);
+
+    // 0x-prefixed hex handle with caption.
+    const req1 = try std.fmt.allocPrint(a, "SET_TAB_SURFACE|id=t_001|right|480|12345|0x1A2B|{s}", .{cap_enc});
+    defer a.free(req1);
+    var p1 = try parseSurfaceRequest(a, req1);
+    defer p1.deinit(a);
+    try testing.expectEqualStrings("id=t_001", p1.tab_selector);
+    try testing.expectEqual(Edge.right, p1.edge);
+    try testing.expectEqual(SizeSpec{ .px = 480 }, p1.size);
+    try testing.expectEqual(@as(u32, 12345), p1.surface.?.pid);
+    try testing.expectEqual(@as(usize, 0x1A2B), p1.surface.?.remote_handle);
+    try testing.expectEqualStrings(cap_text, p1.surface.?.caption_utf8.?);
+
+    // Raw hex handle without 0x prefix and without caption, auto size.
+    var p2 = try parseSurfaceRequest(a, "SET_TAB_SURFACE|0|bottom|auto|42|deadBEEF");
+    defer p2.deinit(a);
+    try testing.expectEqualStrings("0", p2.tab_selector);
+    try testing.expectEqual(Edge.bottom, p2.edge);
+    try testing.expectEqual(SizeSpec.auto, p2.size);
+    try testing.expectEqual(@as(u32, 42), p2.surface.?.pid);
+    try testing.expectEqual(@as(usize, 0xdeadbeef), p2.surface.?.remote_handle);
+    try testing.expect(p2.surface.?.caption_utf8 == null);
+
+    // Clear variants.
+    for ([_][]const u8{
+        "SET_TAB_SURFACE|0|right|0|clear",
+        "SET_TAB_SURFACE|0|right|480|CLEAR",
+        "SET_TAB_SURFACE|0|bottom|480|none",
+        "SET_TAB_SURFACE|0|right|0|1234|0x10",
+    }) |raw| {
+        var cleared = try parseSurfaceRequest(a, raw);
+        defer cleared.deinit(a);
+        try testing.expect(cleared.surface == null);
+        try testing.expectEqual(SizeSpec{ .px = 0 }, cleared.size);
+    }
+}
+
+test "parseSurfaceRequest: rejects malformed usage, edge, size, pid, handle, and caption" {
+    const a = testing.allocator;
+    try testing.expectError(error.InvalidSurfaceUsage, parseSurfaceRequest(a, "SET_TAB_WEB|0|right|480|123|0x10"));
+    try testing.expectError(error.InvalidSurfaceUsage, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480"));
+    try testing.expectError(error.InvalidSurfaceUsage, parseSurfaceRequest(a, "SET_TAB_SURFACE||right|480|123|0x10"));
+    try testing.expectError(error.InvalidSurfaceUsage, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|123"));
+    try testing.expectError(error.InvalidSurfaceUsage, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|123|0x10|cap|extra"));
+    try testing.expectError(error.InvalidEdge, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|left|480|123|0x10"));
+    try testing.expectError(error.InvalidSize, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|-5|123|0x10"));
+    try testing.expectError(error.InvalidPid, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|0|0x10"));
+    try testing.expectError(error.InvalidPid, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|notapid|0x10"));
+    try testing.expectError(error.InvalidHandle, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|123|0"));
+    try testing.expectError(error.InvalidHandle, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|123|0x0"));
+    try testing.expectError(error.InvalidHandle, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|123|0x"));
+    try testing.expectError(error.InvalidHandle, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|123|0xZZZ"));
+    try testing.expectError(error.InvalidBase64, parseSurfaceRequest(a, "SET_TAB_SURFACE|0|right|480|123|0x10|@@@@"));
+
+    var ctrl_b64: [32]u8 = undefined;
+    const ctrl_enc = std.base64.standard.Encoder.encode(&ctrl_b64, "bad\x01cap");
+    const ctrl_req = try std.fmt.allocPrint(a, "SET_TAB_SURFACE|0|right|480|123|0x10|{s}", .{ctrl_enc});
+    defer a.free(ctrl_req);
+    try testing.expectError(error.ControlCharForbidden, parseSurfaceRequest(a, ctrl_req));
+}
+
+test "buildSurfaceFrameXaml: omits Background on SwapChainPanel and escapes captions" {
+    const a = testing.allocator;
+    const edges = [_]Edge{ .right, .bottom };
+    const captions = [_]?[]const u8{ null, "", "Keysynth <A&B>" };
+    for (edges) |edge| for (captions) |cap| {
+        const x = try buildSurfaceFrameXaml(a, edge, cap);
+        defer a.free(x);
+
+        const scp_start = std.mem.indexOf(u8, x, "<SwapChainPanel ") orelse return error.TestUnexpectedResult;
+        const scp_end = std.mem.indexOfPos(u8, x, scp_start, "/>") orelse return error.TestUnexpectedResult;
+        const scp_tag = x[scp_start .. scp_end + 2];
+        try testing.expect(std.mem.indexOf(u8, scp_tag, "x:Name=\"SlotSwapChainPanel\"") != null);
+        try testing.expect(std.mem.indexOf(u8, scp_tag, "AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\"") != null);
+        // SwapChainPanel MUST NEVER carry a Background attribute.
+        try testing.expect(std.mem.indexOf(u8, scp_tag, "Background") == null);
+
+        const thickness = if (edge == .right) "BorderThickness=\"1,0,0,0\"" else "BorderThickness=\"0,1,0,0\"";
+        try testing.expect(std.mem.indexOf(u8, x, thickness) != null);
+
+        if (cap != null and cap.?.len > 0) {
+            try testing.expect(std.mem.indexOf(u8, x, "Text=\"Keysynth &lt;A&amp;B&gt;\"") != null);
+            try testing.expect(std.mem.indexOf(u8, x, "Padding=\"10,6,36,6\"") != null);
+        } else {
+            try testing.expect(std.mem.indexOf(u8, x, "<TextBlock") == null);
+        }
+        try testing.expectEqual(std.mem.count(u8, x, "<Border "), std.mem.count(u8, x, "</Border>"));
+        try testing.expectEqual(std.mem.count(u8, x, "<Grid "), std.mem.count(u8, x, "</Grid>"));
+    };
+}
+
+test "Payload.surface: kind name, 55% ratio, and PendingQueue coalescing frees superseded captions" {
+    const a = testing.allocator;
+    var q = PendingQueue{};
+    defer q.clear(a);
+
+    const p1: Payload = .{ .surface = .{
+        .handle = null,
+        .pid = 1001,
+        .caption_utf8 = try a.dupe(u8, "first"),
+    } };
+    try testing.expectEqualStrings("surface", p1.kindName());
+    try testing.expectEqual(MAX_IMAGE_RATIO, p1.maxRatio());
+    try q.upsert(a, 1, .right, .auto, p1);
+
+    const p2: Payload = .{ .surface = .{
+        .handle = null,
+        .pid = 1002,
+        .caption_utf8 = try a.dupe(u8, "second"),
+    } };
+    try q.upsert(a, 1, .right, .{ .px = 420 }, p2);
+    try testing.expectEqual(@as(usize, 1), q.len());
+
+    var drained = q.drainTake();
+    defer drained.deinit(a);
+    try testing.expectEqual(@as(usize, 1), drained.items.len);
+    try testing.expectEqual(@as(u32, 1002), drained.items[0].payload.surface.pid);
+    try testing.expectEqualStrings("second", drained.items[0].payload.surface.caption_utf8.?);
+    drained.items[0].payload.deinit(a);
+}
+
+test "errorWireMessage covers SET_TAB_SURFACE errors" {
+    try testing.expect(std.mem.startsWith(u8, errorWireMessage(error.InvalidSurfaceUsage), "ERR|usage: SET_TAB_SURFACE|"));
+    try testing.expectEqualStrings("ERR|invalid_pid\n", errorWireMessage(error.InvalidPid));
+    try testing.expectEqualStrings("ERR|invalid_handle\n", errorWireMessage(error.InvalidHandle));
+    try testing.expectEqualStrings("ERR|open_process_failed\n", errorWireMessage(error.OpenProcessFailed));
+    try testing.expectEqualStrings("ERR|duplicate_handle_failed\n", errorWireMessage(error.DuplicateHandleFailed));
 }
