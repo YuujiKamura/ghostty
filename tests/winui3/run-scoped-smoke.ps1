@@ -126,15 +126,15 @@ function Select-UiaTests([string[]]$files) {
             continue
         }
 
-        # 9. Specific UIA test script
-        if ($f -match '^tests/winui3/(test-[^/]+)\.ps1$') {
-            & $add @($Matches[1])
+        # 9. Hook / router plumbing itself -> minimal startup + CP smoke
+        if ($f -eq 'lefthook.yml' -or $f -eq 'tests/winui3/run-scoped-smoke.ps1' -or $f -eq 'tests/winui3/test-scoped-smoke-router.ps1') {
+            & $add @("phase1-ghost-demo-smoke", "phase2-session-detect")
             continue
         }
 
-        # 10. Hook / router plumbing itself -> minimal startup + CP smoke
-        if ($f -eq 'lefthook.yml' -or $f -eq 'tests/winui3/run-scoped-smoke.ps1' -or $f -eq 'tests/winui3/test-scoped-smoke-router.ps1') {
-            & $add @("phase1-ghost-demo-smoke", "phase2-session-detect")
+        # 10. Specific numbered UIA test script (test-02b-..., test-11-..., etc.)
+        if ($f -match '^tests/winui3/(test-[0-9][^/]*)\.ps1$') {
+            & $add @($Matches[1])
             continue
         }
 
