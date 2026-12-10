@@ -1313,14 +1313,10 @@ pub const ControlPlane = struct {
         };
 
         var payload: tab_slot.Payload = if (parsed.surface) |*s| blk: {
-            const dup_handle = tab_slot.duplicateSurfaceHandle(s.pid, s.remote_handle) catch |err| {
-                parsed.deinit(self.allocator);
-                return allocator.dupe(u8, tab_slot.errorWireMessage(err)) catch return "ERR|oom\n";
-            };
             const cap = s.caption_utf8;
             s.caption_utf8 = null;
             break :blk .{ .surface = .{
-                .handle = dup_handle,
+                .handle = @ptrFromInt(s.remote_handle),
                 .pid = s.pid,
                 .caption_utf8 = cap,
             } };

@@ -659,6 +659,7 @@ pub fn Surface(comptime App: type) type {
             avail_w_dip: f64,
             avail_h_dip: f64,
         ) !void {
+            self.slots.setDpiScale(@floatCast(self.content_scale.x));
             return self.slots.applyUpdate(
                 self.app.core_app.alloc,
                 xaml_reader,
@@ -1362,6 +1363,7 @@ pub fn Surface(comptime App: type) type {
                 if (dpi > 0) {
                     const scale: f32 = @as(f32, @floatFromInt(dpi)) / 96.0;
                     self.content_scale = .{ .x = scale, .y = scale };
+                    self.slots.setDpiScale(@floatCast(scale));
                     if (self.core_initialized) {
                         self.core_surface.contentScaleCallback(self.content_scale) catch |err| {
                             log.warn("content scale callback error: {}", .{err});

@@ -15,6 +15,7 @@ const winrt = @import("winrt.zig");
 const com_native = @import("com_native.zig");
 const native_interop = @import("native_interop.zig");
 const os = @import("os.zig");
+const d3d = @import("surface_d3d.zig");
 
 const log = std.log.scoped(.winui3_tab_slot);
 
@@ -551,10 +552,7 @@ pub const SurfacePayload = struct {
     caption_utf8: ?[]u8 = null,
 
     pub fn deinit(self: *SurfacePayload, allocator: Allocator) void {
-        if (self.handle) |h| {
-            std.os.windows.CloseHandle(h);
-            self.handle = null;
-        }
+        self.handle = null;
         if (self.caption_utf8) |c| allocator.free(c);
         self.* = undefined;
     }
@@ -1594,7 +1592,7 @@ pub fn buildSurfaceFrameXaml(
         .right => "1,0,0,0",
         .bottom => "0,1,0,0",
     });
-    try out.appendSlice(allocator, "\" Padding=\"10\">");
+    try out.appendSlice(allocator, "\" Padding=\"6\">");
 
     const has_caption = if (caption_utf8) |c| std.mem.trim(u8, c, " \t").len > 0 else false;
     if (has_caption) {
@@ -1609,14 +1607,14 @@ pub fn buildSurfaceFrameXaml(
         try out.appendSlice(
             allocator,
             "\"/></Border>" ++
-                "<SwapChainPanel x:Name=\"SlotSwapChainPanel\" Grid.Row=\"1\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
+                "<Grid x:Name=\"SlotSurfaceHost\" Grid.Row=\"1\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
                 "HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Stretch\"/>" ++
                 "</Grid>",
         );
     } else {
         try out.appendSlice(
             allocator,
-            "<SwapChainPanel x:Name=\"SlotSwapChainPanel\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
+            "<Grid x:Name=\"SlotSurfaceHost\" AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\" " ++
                 "HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Stretch\"/>",
         );
     }
@@ -1930,11 +1928,27 @@ pub const SlotChrome = struct {
     web_cdp_view: ?*@import("web_cdp_winrt.zig").IWebView2 = null,
     /// The WebView2 had keyboard focus last (GotFocus without a LostFocus).
     web_focused: bool = false,
-    /// External DirectComposition surface shown on this edge (`SET_TAB_SURFACE`).
+    /// External shared D3D11 texture surface shown on this edge (`SET_TAB_SURFACE`).
+    surface_host: ?*winrt.IInspectable = null,
     surface_panel: ?*winrt.IInspectable = null,
-    surface_native2: ?*native_interop.ISwapChainPanelNative2 = null,
+    surface_native: ?*com.ISwapChainPanelNative = null,
+    surface_d3d_device: ?*d3d.ID3D11Device = null,
+    surface_d3d_ctx: ?*d3d.ID3D11DeviceContext = null,
+    surface_swap_chain: ?*d3d.IDXGISwapChain1 = null,
+    surface_swap_chain2: ?*d3d.IDXGISwapChain2 = null,
     surface_handle: ?os.HANDLE = null,
+    surface_pid: u32 = 0,
+    surface_tex_w: u32 = 0,
+    surface_tex_h: u32 = 0,
+    surface_drawn_w: f64 = 0,
+    surface_drawn_h: f64 = 0,
+    surface_last_req_w: u32 = 0,
+    surface_last_req_h: u32 = 0,
     surface_loaded_token: gen.EventRegistrationToken = 0,
+    surface_size_token: gen.EventRegistrationToken = 0,
+    surface_size_on_host: bool = false,
+    surface_ptr_tokens: [6]gen.EventRegistrationToken = .{ 0, 0, 0, 0, 0, 0 },
+    surface_dragging: bool = false,
     surface_bound: bool = false,
 
     fn releaseWeb(self: *SlotChrome) void {
@@ -1946,30 +1960,70 @@ pub const SlotChrome = struct {
     }
 
     fn releaseSurface(self: *SlotChrome) void {
-        if (self.surface_panel) |panel| {
-            if (self.surface_loaded_token != 0) {
-                if (panel.queryInterface(com.IFrameworkElement)) |fe| {
+        if (self.surface_host) |host| {
+            if (host.queryInterface(com.IUIElement)) |ue| {
+                defer ue.release();
+                if (self.surface_ptr_tokens[0] != 0) ue.RemovePointerPressed(self.surface_ptr_tokens[0]) catch {};
+                if (self.surface_ptr_tokens[1] != 0) ue.RemovePointerMoved(self.surface_ptr_tokens[1]) catch {};
+                if (self.surface_ptr_tokens[2] != 0) ue.RemovePointerReleased(self.surface_ptr_tokens[2]) catch {};
+                if (self.surface_ptr_tokens[3] != 0) ue.RemovePointerWheelChanged(self.surface_ptr_tokens[3]) catch {};
+                if (self.surface_ptr_tokens[4] != 0) ue.RemovePointerCanceled(self.surface_ptr_tokens[4]) catch {};
+                if (self.surface_ptr_tokens[5] != 0) ue.RemovePointerCaptureLost(self.surface_ptr_tokens[5]) catch {};
+            } else |_| {}
+            if (self.surface_size_on_host and self.surface_size_token != 0) {
+                if (host.queryInterface(com.IFrameworkElement)) |fe| {
                     defer fe.release();
-                    fe.RemoveLoaded(self.surface_loaded_token) catch {};
+                    fe.RemoveSizeChanged(self.surface_size_token) catch {};
                 } else |_| {}
-                self.surface_loaded_token = 0;
             }
-        } else {
-            self.surface_loaded_token = 0;
+            _ = host.release();
+            self.surface_host = null;
         }
-        if (self.surface_native2) |native2| {
-            native2.setSwapChainHandle(null) catch {};
-            native2.release();
-            self.surface_native2 = null;
+        self.surface_ptr_tokens = .{ 0, 0, 0, 0, 0, 0 };
+        if (self.surface_panel) |panel| {
+            if (panel.queryInterface(com.IFrameworkElement)) |fe| {
+                defer fe.release();
+                if (self.surface_loaded_token != 0) fe.RemoveLoaded(self.surface_loaded_token) catch {};
+                if (!self.surface_size_on_host and self.surface_size_token != 0) fe.RemoveSizeChanged(self.surface_size_token) catch {};
+            } else |_| {}
+        }
+        self.surface_loaded_token = 0;
+        self.surface_size_token = 0;
+        self.surface_size_on_host = false;
+        if (self.surface_native) |native| {
+            native.setSwapChain(null) catch {};
+            native.release();
+            self.surface_native = null;
+        }
+        if (self.surface_swap_chain2) |sc2| {
+            sc2.release();
+            self.surface_swap_chain2 = null;
+        }
+        if (self.surface_swap_chain) |sc| {
+            sc.release();
+            self.surface_swap_chain = null;
+        }
+        if (self.surface_d3d_ctx) |ctx| {
+            ctx.release();
+            self.surface_d3d_ctx = null;
+        }
+        if (self.surface_d3d_device) |dev| {
+            dev.release();
+            self.surface_d3d_device = null;
         }
         if (self.surface_panel) |panel| {
             _ = panel.release();
             self.surface_panel = null;
         }
-        if (self.surface_handle) |h| {
-            std.os.windows.CloseHandle(h);
-            self.surface_handle = null;
-        }
+        self.surface_handle = null;
+        self.surface_pid = 0;
+        self.surface_tex_w = 0;
+        self.surface_tex_h = 0;
+        self.surface_drawn_w = 0;
+        self.surface_drawn_h = 0;
+        self.surface_last_req_w = 0;
+        self.surface_last_req_h = 0;
+        self.surface_dragging = false;
         self.surface_bound = false;
     }
 
@@ -1991,6 +2045,325 @@ pub const SlotChrome = struct {
 const ChromePointerDelegate = gen.PointerEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
 const ChromeTappedDelegate = gen.TappedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
 const ChromeRoutedDelegate = gen.RoutedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
+const ChromeSizeChangedDelegate = gen.SizeChangedEventHandlerImpl(SlotChrome, *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void);
+
+/// Non-blocking background pipe dispatcher for external surface pointer/resize events.
+/// Keeps all named-pipe I/O off the WinUI 3 UI STA thread (deadlock-discipline.md).
+const SurfaceEventBus = struct {
+    const CAP = 64;
+    const Item = struct {
+        pid: u32 = 0,
+        len: u8 = 0,
+        is_move: bool = false,
+        is_resize: bool = false,
+        buf: [160]u8 = undefined,
+    };
+
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    ring: [CAP]Item = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    started: bool = false,
+
+    fn enqueue(self: *SurfaceEventBus, pid: u32, msg: []const u8, is_move: bool, is_resize: bool) void {
+        if (pid == 0 or msg.len == 0 or msg.len > 160) return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (!self.started) {
+            self.started = true;
+            const th = std.Thread.spawn(.{}, workerMain, .{self}) catch {
+                self.started = false;
+                return;
+            };
+            th.detach();
+        }
+
+        // Coalesce consecutive move events or any pending resize for the same client.
+        if (is_move and self.count > 0) {
+            const last_idx = (self.head + self.count - 1) % CAP;
+            if (self.ring[last_idx].pid == pid and self.ring[last_idx].is_move) {
+                @memcpy(self.ring[last_idx].buf[0..msg.len], msg);
+                self.ring[last_idx].len = @intCast(msg.len);
+                return;
+            }
+        }
+        if (is_resize and self.count > 0) {
+            var i: usize = 0;
+            while (i < self.count) : (i += 1) {
+                const idx = (self.head + i) % CAP;
+                if (self.ring[idx].pid == pid and self.ring[idx].is_resize) {
+                    @memcpy(self.ring[idx].buf[0..msg.len], msg);
+                    self.ring[idx].len = @intCast(msg.len);
+                    return;
+                }
+            }
+        }
+
+        if (self.count >= CAP) {
+            if (is_move) return; // Never evict press/release/wheel/resize for a move.
+            self.head = (self.head + 1) % CAP;
+            self.count -= 1;
+        }
+
+        const tail = (self.head + self.count) % CAP;
+        var item = Item{
+            .pid = pid,
+            .len = @intCast(msg.len),
+            .is_move = is_move,
+            .is_resize = is_resize,
+        };
+        @memcpy(item.buf[0..msg.len], msg);
+        self.ring[tail] = item;
+        self.count += 1;
+        self.cond.signal();
+    }
+
+    fn workerMain(self: *SurfaceEventBus) void {
+        while (true) {
+            var item: Item = undefined;
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                while (self.count == 0) {
+                    self.cond.wait(&self.mutex);
+                }
+                item = self.ring[self.head];
+                self.head = (self.head + 1) % CAP;
+                self.count -= 1;
+            }
+            sendSurfaceEventBlocking(item.pid, item.buf[0..item.len]);
+        }
+    }
+
+    fn sendSurfaceEventBlocking(pid: u32, msg: []const u8) void {
+        var pipe_buf: [128]u8 = undefined;
+        const pipe_name = std.fmt.bufPrintZ(&pipe_buf, "\\\\.\\pipe\\ghostty-surface-evt-{d}", .{pid}) catch return;
+        const h = os.CreateFileA(
+            pipe_name.ptr,
+            os.GENERIC_WRITE,
+            0,
+            null,
+            os.OPEN_EXISTING,
+            0,
+            null,
+        );
+        if (h == os.INVALID_HANDLE_VALUE) return;
+        defer std.os.windows.CloseHandle(h);
+        var written: os.DWORD = 0;
+        _ = os.WriteFile(h, msg.ptr, @intCast(msg.len), &written, null);
+    }
+};
+
+var surface_event_bus: SurfaceEventBus = .{};
+
+fn chromeDpiScale(chrome: *SlotChrome) f64 {
+    if (chrome.slots) |slots| {
+        if (slots.dpi_scale > 0.25 and slots.dpi_scale <= 8.0) return slots.dpi_scale;
+    }
+    const dpi_raw = os.GetDpiForSystem();
+    return if (dpi_raw >= 96) @as(f64, @floatFromInt(dpi_raw)) / 96.0 else 1.0;
+}
+
+fn updateSurfaceMatrix(chrome: *SlotChrome) void {
+    const sc2 = chrome.surface_swap_chain2 orelse return;
+    const host = chrome.surface_host orelse chrome.surface_panel orelse return;
+    if (chrome.surface_tex_w == 0 or chrome.surface_tex_h == 0) return;
+    const fe = host.queryInterface(com.IFrameworkElement) catch return;
+    defer fe.release();
+    const actual_w = fe.ActualWidth() catch return;
+    const actual_h = fe.ActualHeight() catch return;
+    if (actual_w < 2.0 or actual_h < 2.0) return;
+    const dpi_scale = chromeDpiScale(chrome);
+    const tex_w: f64 = @floatFromInt(chrome.surface_tex_w);
+    const tex_h: f64 = @floatFromInt(chrome.surface_tex_h);
+    // WinUI 3 SwapChainPanel maps 1 swap-chain texel to 1 DIP before the DXGI matrix.
+    // Setting s = min(actual_w / tex_w, actual_h / tex_h) scales the swap chain in DIP space
+    // to fit the host exactly (when tex = actual * dpi_scale, s = 1/dpi_scale -> exact 1:1 physical pixels).
+    const sx_full = actual_w / tex_w;
+    const sy_full = actual_h / tex_h;
+    const s_f64 = @min(sx_full, sy_full);
+    const s: f32 = @floatCast(s_f64);
+    const mat = d3d.DXGI_MATRIX_3X2_F{ ._11 = s, ._22 = s };
+    sc2.setMatrixTransform(&mat) catch |err| {
+        log.warn("tab_slot: SetMatrixTransform failed s={d:.3} err={}", .{ s, err });
+        return;
+    };
+    chrome.surface_drawn_w = tex_w * s_f64;
+    chrome.surface_drawn_h = tex_h * s_f64;
+    log.info("tab_slot: SetMatrixTransform ok host={d:.0}x{d:.0} tex={}x{} dpi={d:.2} s={d:.4}", .{
+        actual_w, actual_h, chrome.surface_tex_w, chrome.surface_tex_h, dpi_scale, s,
+    });
+}
+
+fn notifySurfaceResize(chrome: *SlotChrome) void {
+    if (chrome.surface_pid == 0) return;
+    const host = chrome.surface_host orelse return;
+    const fe = host.queryInterface(com.IFrameworkElement) catch return;
+    defer fe.release();
+    const actual_w = fe.ActualWidth() catch return;
+    const actual_h = fe.ActualHeight() catch return;
+    if (actual_w < 16.0 or actual_h < 16.0) return;
+    const dpi_scale = chromeDpiScale(chrome);
+    const phys_w: u32 = @intFromFloat(std.math.clamp(@round(actual_w * dpi_scale), 64.0, 4096.0));
+    const phys_h: u32 = @intFromFloat(std.math.clamp(@round(actual_h * dpi_scale), 64.0, 4096.0));
+    if (phys_w == chrome.surface_last_req_w and phys_h == chrome.surface_last_req_h) return;
+    chrome.surface_last_req_w = phys_w;
+    chrome.surface_last_req_h = phys_h;
+    var msg_buf: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "RESIZE|{d}|{d}|{d:.4}\n", .{ phys_w, phys_h, dpi_scale }) catch return;
+    surface_event_bus.enqueue(chrome.surface_pid, msg, false, true);
+}
+
+fn copyAndPresentShared(
+    chrome: *SlotChrome,
+    device: *d3d.ID3D11Device,
+    ctx: *d3d.ID3D11DeviceContext,
+    sc: *d3d.IDXGISwapChain1,
+    handle: os.HANDLE,
+) bool {
+    const src_tex = device.openSharedTexture2D(handle) catch |err| {
+        log.warn("tab_slot: openSharedTexture2D failed handle=0x{x} err={}", .{ @intFromPtr(handle), err });
+        return false;
+    };
+    defer src_tex.release();
+
+    const desc = src_tex.getDesc();
+    d3d.validateSharedTextureDesc(desc) catch |err| {
+        log.warn("tab_slot: invalid shared texture desc {}x{} fmt={} mips={} samples={} err={}", .{
+            desc.Width, desc.Height, desc.Format, desc.MipLevels, desc.SampleDesc.Count, err,
+        });
+        return false;
+    };
+
+    if (desc.Width != chrome.surface_tex_w or desc.Height != chrome.surface_tex_h) {
+        sc.resizeBuffers(2, desc.Width, desc.Height, .B8G8R8A8_UNORM, 0) catch |err| {
+            log.warn("tab_slot: ResizeBuffers {}x{} failed err={}", .{ desc.Width, desc.Height, err });
+            return false;
+        };
+        chrome.surface_tex_w = desc.Width;
+        chrome.surface_tex_h = desc.Height;
+    }
+
+    const km_opt = src_tex.queryKeyedMutex();
+    defer if (km_opt) |km| km.release();
+    if (km_opt) |km| {
+        km.acquireSync(0, 50) catch |err| {
+            log.warn("tab_slot: IDXGIKeyedMutex::AcquireSync failed err={}", .{err});
+            return false;
+        };
+    }
+    defer if (km_opt) |km| km.releaseSync(0);
+
+    const back_buf = sc.getBuffer(0) catch return false;
+    defer back_buf.release();
+    ctx.copyResource(@ptrCast(back_buf), @ptrCast(src_tex));
+    // Apply matrix BEFORE Present so the transform takes effect on this frame.
+    updateSurfaceMatrix(chrome);
+    sc.present(0, 0) catch return false;
+    return true;
+}
+
+fn refreshBoundSurface(chrome: *SlotChrome, handle: os.HANDLE) bool {
+    const device = chrome.surface_d3d_device orelse return false;
+    const ctx = chrome.surface_d3d_ctx orelse return false;
+    const sc = chrome.surface_swap_chain orelse return false;
+    if (!copyAndPresentShared(chrome, device, ctx, sc, handle)) return false;
+    chrome.surface_handle = handle;
+    return true;
+}
+
+fn onSurfaceSizeChanged(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    if (!chrome.surface_bound) return;
+    updateSurfaceMatrix(chrome);
+    notifySurfaceResize(chrome);
+}
+
+fn sendSurfaceEvent(pid: u32, kind: []const u8, x_norm: f64, y_norm: f64, wheel: i32, buttons: u32) void {
+    if (pid == 0) return;
+    var msg_buf: [160]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "PTR|{s}|{d:.5}|{d:.5}|{d}|{d}\n", .{ kind, x_norm, y_norm, wheel, buttons }) catch return;
+    surface_event_bus.enqueue(pid, msg, std.mem.eql(u8, kind, "move"), false);
+}
+
+fn dispatchSurfacePointer(chrome: *SlotChrome, kind: []const u8, args: ?*anyopaque, include_wheel: bool) void {
+    if (chrome.surface_pid == 0) return;
+    const ea: *com.IPointerRoutedEventArgs = @ptrCast(@alignCast(args orelse return));
+    const host = chrome.surface_host orelse return;
+    const host_ue = host.queryInterface(com.IUIElement) catch return;
+    defer host_ue.release();
+    const host_fe = host.queryInterface(com.IFrameworkElement) catch return;
+    defer host_fe.release();
+    const w = host_fe.ActualWidth() catch return;
+    const h = host_fe.ActualHeight() catch return;
+    if (w < 1.0 or h < 1.0) return;
+
+    if (std.mem.eql(u8, kind, "cancel")) {
+        chrome.surface_dragging = false;
+        sendSurfaceEvent(chrome.surface_pid, "cancel", 0, 0, 0, 0);
+        return;
+    }
+
+    const pt = ea.getCurrentPoint(@ptrCast(host_ue)) catch return;
+    defer pt.release();
+    const pos = pt.Position() catch return;
+    var wheel: i32 = 0;
+    var buttons: u32 = 0;
+    if (pt.Properties()) |props| {
+        defer props.release();
+        if (include_wheel) wheel = props.MouseWheelDelta() catch 0;
+        if (props.IsLeftButtonPressed() catch false) buttons |= 1;
+        if (props.IsRightButtonPressed() catch false) buttons |= 2;
+        if (props.IsMiddleButtonPressed() catch false) buttons |= 4;
+    } else |_| {}
+
+    const drawn_w = if (chrome.surface_drawn_w > 1.0) chrome.surface_drawn_w else w;
+    const drawn_h = if (chrome.surface_drawn_h > 1.0) chrome.surface_drawn_h else h;
+    const in_bounds = pos.X >= 0.0 and pos.Y >= 0.0 and pos.X <= drawn_w and pos.Y <= drawn_h;
+
+    if (std.mem.eql(u8, kind, "press")) {
+        if (!in_bounds) return;
+        chrome.surface_dragging = true;
+        if (ea.Pointer()) |ptr| {
+            defer ptr.release();
+            _ = host_ue.CapturePointer(@ptrCast(ptr)) catch {};
+        } else |_| {}
+    } else if (std.mem.eql(u8, kind, "release")) {
+        if (chrome.surface_dragging) {
+            chrome.surface_dragging = false;
+            if (ea.Pointer()) |ptr| {
+                defer ptr.release();
+                host_ue.ReleasePointerCapture(@ptrCast(ptr)) catch {};
+            } else |_| {}
+        } else if (!in_bounds) {
+            return;
+        }
+    } else if (!chrome.surface_dragging and !in_bounds) {
+        return;
+    }
+
+    const xn = std.math.clamp(pos.X / drawn_w, 0.0, 1.0);
+    const yn = std.math.clamp(pos.Y / drawn_h, 0.0, 1.0);
+    sendSurfaceEvent(chrome.surface_pid, kind, xn, yn, wheel, buttons);
+    ea.SetHandled(true) catch {};
+}
+
+fn onSurfacePointerPressed(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    dispatchSurfacePointer(chrome, "press", args, false);
+}
+fn onSurfacePointerMoved(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    dispatchSurfacePointer(chrome, "move", args, false);
+}
+fn onSurfacePointerReleased(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    dispatchSurfacePointer(chrome, "release", args, false);
+}
+fn onSurfacePointerWheel(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    dispatchSurfacePointer(chrome, "wheel", args, true);
+}
+fn onSurfacePointerCanceled(chrome: *SlotChrome, _: ?*anyopaque, args: ?*anyopaque) void {
+    dispatchSurfacePointer(chrome, "cancel", args, false);
+}
 
 fn onWebGotFocus(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
     chrome.web_focused = true;
@@ -2004,14 +2377,139 @@ fn onWebLostFocus(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
 
 fn onSurfaceLoaded(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
     if (chrome.surface_bound) return;
-    const native2 = chrome.surface_native2 orelse return;
+    const native = chrome.surface_native orelse return;
     const handle = chrome.surface_handle orelse return;
-    native2.setSwapChainHandle(handle) catch |err| {
-        log.warn("tab_slot: surface Loaded SetSwapChainHandle failed edge={s} err={}", .{ chrome.edge.name(), err });
+
+    const feature_levels = [_]d3d.D3D_FEATURE_LEVEL{.@"11_0"};
+    var device_opt: ?*d3d.ID3D11Device = null;
+    var ctx_opt: ?*d3d.ID3D11DeviceContext = null;
+    var fl: d3d.D3D_FEATURE_LEVEL = .@"11_0";
+    const dev_hr = d3d.D3D11CreateDevice(
+        null,
+        .HARDWARE,
+        null,
+        d3d.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &feature_levels,
+        feature_levels.len,
+        d3d.D3D11_SDK_VERSION,
+        &device_opt,
+        &fl,
+        &ctx_opt,
+    );
+    if (dev_hr < 0 or device_opt == null or ctx_opt == null) {
+        log.warn("tab_slot: D3D11CreateDevice failed hr=0x{x:0>8}", .{@as(u32, @bitCast(dev_hr))});
+        return;
+    }
+    const device = device_opt.?;
+    const ctx = ctx_opt.?;
+    errdefer {
+        ctx.release();
+        device.release();
+    }
+
+    const src_tex = device.openSharedTexture2D(handle) catch |err| {
+        log.warn("tab_slot: openSharedTexture2D failed handle=0x{x} err={}", .{ @intFromPtr(handle), err });
+        ctx.release();
+        device.release();
         return;
     };
+    defer src_tex.release();
+
+    const tex_desc = src_tex.getDesc();
+    d3d.validateSharedTextureDesc(tex_desc) catch |err| {
+        log.warn("tab_slot: invalid shared texture desc {}x{} fmt={} err={}", .{
+            tex_desc.Width, tex_desc.Height, tex_desc.Format, err,
+        });
+        ctx.release();
+        device.release();
+        return;
+    };
+    const w = tex_desc.Width;
+    const h = tex_desc.Height;
+
+    var factory_raw: ?*anyopaque = null;
+    const f_hr = d3d.CreateDXGIFactory1(&d3d.IDXGIFactory2.IID, &factory_raw);
+    if (f_hr < 0 or factory_raw == null) {
+        log.warn("tab_slot: CreateDXGIFactory1 failed hr=0x{x:0>8}", .{@as(u32, @bitCast(f_hr))});
+        ctx.release();
+        device.release();
+        return;
+    }
+    const factory: *d3d.IDXGIFactory2 = @ptrCast(@alignCast(factory_raw.?));
+    defer factory.release();
+
+    const sc_desc = d3d.DXGI_SWAP_CHAIN_DESC1{
+        .Width = w,
+        .Height = h,
+        .Format = .B8G8R8A8_UNORM,
+        .Stereo = 0,
+        .SampleDesc = .{ .Count = 1, .Quality = 0 },
+        .BufferUsage = d3d.DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        .BufferCount = 2,
+        .Scaling = .STRETCH,
+        .SwapEffect = .FLIP_SEQUENTIAL,
+        .AlphaMode = .PREMULTIPLIED,
+        .Flags = 0,
+    };
+    const sc = factory.createSwapChainForComposition(@ptrCast(device), &sc_desc) catch |err| {
+        log.warn("tab_slot: CreateSwapChainForComposition failed {}x{} err={}", .{ w, h, err });
+        ctx.release();
+        device.release();
+        return;
+    };
+    const sc2 = sc.querySwapChain2() catch |err| {
+        log.warn("tab_slot: QI(IDXGISwapChain2) failed err={}", .{err});
+        sc.release();
+        ctx.release();
+        device.release();
+        return;
+    };
+
+    chrome.surface_d3d_device = device;
+    chrome.surface_d3d_ctx = ctx;
+    chrome.surface_swap_chain = sc;
+    chrome.surface_swap_chain2 = sc2;
+    chrome.surface_tex_w = w;
+    chrome.surface_tex_h = h;
+
+    native.setSwapChain(@ptrCast(sc)) catch |err| {
+        log.warn("tab_slot: ISwapChainPanelNative::SetSwapChain failed err={}", .{err});
+        chrome.surface_swap_chain2 = null;
+        chrome.surface_swap_chain = null;
+        chrome.surface_d3d_ctx = null;
+        chrome.surface_d3d_device = null;
+        sc2.release();
+        sc.release();
+        ctx.release();
+        device.release();
+        return;
+    };
+
+    // Synchronize keyed mutex (if present), copy, apply matrix BEFORE present, and present.
+    {
+        const km_opt = src_tex.queryKeyedMutex();
+        defer if (km_opt) |km| km.release();
+        if (km_opt) |km| {
+            km.acquireSync(0, 50) catch {};
+        }
+        defer if (km_opt) |km| km.releaseSync(0);
+
+        const back_buf = sc.getBuffer(0) catch |err| {
+            log.warn("tab_slot: sc.getBuffer(0) failed err={}", .{err});
+            return;
+        };
+        defer back_buf.release();
+        ctx.copyResource(@ptrCast(back_buf), @ptrCast(src_tex));
+        updateSurfaceMatrix(chrome);
+        sc.present(0, 0) catch |err| {
+            log.warn("tab_slot: sc.present failed err={}", .{err});
+            return;
+        };
+    }
+
     chrome.surface_bound = true;
-    log.info("tab_slot: surface bound on Loaded edge={s}", .{chrome.edge.name()});
+    notifySurfaceResize(chrome);
+    log.info("tab_slot: shared D3D11 surface bound on Loaded edge={s} size={}x{}", .{ chrome.edge.name(), w, h });
 }
 
 fn makeBrush(color: gen.Color) ?*gen.ISolidColorBrush {
@@ -2035,6 +2533,7 @@ fn setPanelBackground(panel: ?*com.IPanel, color: gen.Color) void {
 }
 
 const CHROME_IDLE = gen.Color{ .A = 1, .R = 0, .G = 0, .B = 0 }; // transparent but hit-testable
+const SURFACE_HOST_BG = gen.Color{ .A = 255, .R = 0x11, .G = 0x14, .B = 0x1C }; // opaque canvas backdrop (no desktop bleed-through)
 const SPLITTER_HOVER = gen.Color{ .A = 90, .R = 0x60, .G = 0x7D, .B = 0xB0 };
 const CLOSE_HOVER = gen.Color{ .A = 255, .R = 0xC4, .G = 0x2B, .B = 0x1C };
 
@@ -2154,7 +2653,24 @@ pub const SurfaceSlots = struct {
     bottom_image_stack_fe: ?*com.IFrameworkElement = null,
     right_chrome: SlotChrome = .{ .edge = .right },
     bottom_chrome: SlotChrome = .{ .edge = .bottom },
+    dpi_scale: f64 = 1.0,
     detached: bool = false,
+
+    pub fn setDpiScale(self: *SurfaceSlots, scale: f64) void {
+        if (scale <= 0.25 or scale > 8.0) return;
+        const changed = @abs(self.dpi_scale - scale) > 0.001;
+        self.dpi_scale = scale;
+        if (changed) {
+            if (self.right_chrome.surface_bound) {
+                updateSurfaceMatrix(&self.right_chrome);
+                notifySurfaceResize(&self.right_chrome);
+            }
+            if (self.bottom_chrome.surface_bound) {
+                updateSurfaceMatrix(&self.bottom_chrome);
+                notifySurfaceResize(&self.bottom_chrome);
+            }
+        }
+    }
 
     fn chromeFor(self: *SurfaceSlots, edge: Edge) *SlotChrome {
         return switch (edge) {
@@ -2367,6 +2883,25 @@ pub const SurfaceSlots = struct {
         }
 
         self.ensureChrome(alloc, xaml_reader, edge);
+        // Fast-path: if a surface is already bound on this edge, update in-place
+        // (supports both same-handle redraws and new-handle resize swaps without
+        // rebuilding XAML or tearing down the existing visual on error).
+        if (payload.* == .surface) {
+            const surf = &payload.surface;
+            const chrome = self.chromeFor(edge);
+            if (chrome.surface_bound and surf.handle != null) {
+                const new_handle = surf.handle.?;
+                chrome.surface_pid = surf.pid;
+                if (refreshBoundSurface(chrome, new_handle)) {
+                    surf.handle = null;
+                    return;
+                }
+                // Keep existing surface intact if the incoming handle failed validation/open.
+                log.warn("applyUpdate(surface): in-place refresh failed; preserving existing bound surface", .{});
+                surf.handle = null;
+                return;
+            }
+        }
         // Whatever was shown before is replaced below.
         self.chromeFor(edge).releaseWeb();
         self.chromeFor(edge).releaseSurface();
@@ -2415,21 +2950,51 @@ pub const SurfaceSlots = struct {
                 const handle = surf.handle orelse return error.InvalidHandle;
                 const frame_xaml = try buildSurfaceFrameXaml(alloc, edge, surf.caption_utf8);
                 defer alloc.free(frame_xaml);
-                const loaded = try loadTrustedXaml(alloc, xaml_reader, frame_xaml);
+                const loaded = loadTrustedXaml(alloc, xaml_reader, frame_xaml) catch |err| {
+                    log.warn("applyUpdate(surface): loadTrustedXaml failed: {}", .{err});
+                    return err;
+                };
                 defer _ = loaded.release();
 
                 const frame_fe = try loaded.queryInterface(com.IFrameworkElement);
                 defer frame_fe.release();
-                const panel_name = try winrt.hstring("SlotSwapChainPanel");
-                defer winrt.deleteHString(panel_name);
-                const panel_gen = try frame_fe.FindName(panel_name);
-                var owned_panel: ?*winrt.IInspectable = @ptrCast(@alignCast(panel_gen));
+                const host_name = try winrt.hstring("SlotSurfaceHost");
+                defer winrt.deleteHString(host_name);
+                const host_gen = frame_fe.FindName(host_name) catch |err| {
+                    log.warn("applyUpdate(surface): FindName(SlotSurfaceHost) failed: {}", .{err});
+                    return err;
+                };
+                const host_insp: *winrt.IInspectable = @ptrCast(@alignCast(host_gen));
+                defer _ = host_insp.release();
+                const host_panel = try host_insp.queryInterface(com.IPanel);
+                defer host_panel.release();
+                // Opaque hit-testable background on the host Grid (never on SwapChainPanel)
+                // so empty areas never bleed through to the desktop and pointer/wheel events
+                // on the CAD canvas are captured cleanly.
+                setPanelBackground(host_panel, SURFACE_HOST_BG);
+
+                // Activate SwapChainPanel directly via RoActivateInstance (same as Surface.zig:274)
+                // instead of XamlReader.Load, which rejects SwapChainPanel in XAML Islands.
+                const panel_class = try winrt.hstring("Microsoft.UI.Xaml.Controls.SwapChainPanel");
+                defer winrt.deleteHString(panel_class);
+                var owned_panel: ?*winrt.IInspectable = winrt.activateInstance(panel_class) catch |err| {
+                    log.warn("applyUpdate(surface): activateInstance(SwapChainPanel) failed: {}", .{err});
+                    return err;
+                };
                 errdefer if (owned_panel) |p| {
                     _ = p.release();
                 };
 
-                var owned_native2: ?*native_interop.ISwapChainPanelNative2 = try owned_panel.?.queryInterface(native_interop.ISwapChainPanelNative2);
-                errdefer if (owned_native2) |n| n.release();
+                var owned_native: ?*com.ISwapChainPanelNative = owned_panel.?.queryInterface(com.ISwapChainPanelNative) catch |err| {
+                    log.warn("applyUpdate(surface): QI(ISwapChainPanelNative) failed: {}", .{err});
+                    return err;
+                };
+                errdefer if (owned_native) |n| n.release();
+
+                const host_children_raw = try host_panel.Children();
+                const host_children: *com.IVector = @ptrCast(@alignCast(host_children_raw));
+                defer host_children.release();
+                try host_children.append(@ptrCast(owned_panel.?));
 
                 const chrome = self.chromeFor(edge);
                 const panel_fe = try owned_panel.?.queryInterface(com.IFrameworkElement);
@@ -2444,24 +3009,74 @@ pub const SurfaceSlots = struct {
                 defer loaded_delegate.release();
                 const loaded_token = try panel_fe.AddLoaded(loaded_delegate.comPtr());
 
-                // Transfer ownership of COM interfaces and the duplicated handle
-                // to `chrome` before attaching so a synchronous Loaded callback
-                // sees valid state and `payload.deinit()` will not double-close.
+                const size_delegate = try ChromeSizeChangedDelegate.createWithIid(
+                    std.heap.page_allocator,
+                    chrome,
+                    &onSurfaceSizeChanged,
+                    &com.IID_SizeChangedEventHandler,
+                );
+                defer size_delegate.release();
+                // Register SizeChanged on host_insp (which has HorizontalAlignment=Stretch)
+                // and remember which object owns the token so releaseSurface unregisters cleanly.
+                var size_on_host = false;
+                const size_token = if (host_insp.queryInterface(com.IFrameworkElement)) |hfe| blk: {
+                    defer hfe.release();
+                    size_on_host = true;
+                    break :blk hfe.AddSizeChanged(size_delegate.comPtr()) catch 0;
+                } else |_| panel_fe.AddSizeChanged(size_delegate.comPtr()) catch 0;
+
+                // Register pointer/wheel/cancel/capture-lost forwarding handlers on host_insp.
+                _ = host_insp.addRef();
+                chrome.surface_host = host_insp;
+                if (host_insp.queryInterface(com.IUIElement)) |host_ue| {
+                    defer host_ue.release();
+                    if (ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfacePointerPressed, &com.IID_PointerEventHandler)) |d| {
+                        defer d.release();
+                        chrome.surface_ptr_tokens[0] = host_ue.AddPointerPressed(d.comPtr()) catch 0;
+                    } else |_| {}
+                    if (ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfacePointerMoved, &com.IID_PointerEventHandler)) |d| {
+                        defer d.release();
+                        chrome.surface_ptr_tokens[1] = host_ue.AddPointerMoved(d.comPtr()) catch 0;
+                    } else |_| {}
+                    if (ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfacePointerReleased, &com.IID_PointerEventHandler)) |d| {
+                        defer d.release();
+                        chrome.surface_ptr_tokens[2] = host_ue.AddPointerReleased(d.comPtr()) catch 0;
+                    } else |_| {}
+                    if (ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfacePointerWheel, &com.IID_PointerEventHandler)) |d| {
+                        defer d.release();
+                        chrome.surface_ptr_tokens[3] = host_ue.AddPointerWheelChanged(d.comPtr()) catch 0;
+                    } else |_| {}
+                    if (ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfacePointerCanceled, &com.IID_PointerEventHandler)) |d| {
+                        defer d.release();
+                        chrome.surface_ptr_tokens[4] = host_ue.AddPointerCanceled(d.comPtr()) catch 0;
+                    } else |_| {}
+                    if (ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, &onSurfacePointerCanceled, &com.IID_PointerEventHandler)) |d| {
+                        defer d.release();
+                        chrome.surface_ptr_tokens[5] = host_ue.AddPointerCaptureLost(d.comPtr()) catch 0;
+                    } else |_| {}
+                } else |_| {}
+
+                // Transfer ownership of COM interfaces to `chrome` before attaching.
                 chrome.surface_panel = owned_panel;
-                chrome.surface_native2 = owned_native2;
+                chrome.surface_native = owned_native;
                 chrome.surface_handle = handle;
+                chrome.surface_pid = surf.pid;
                 chrome.surface_loaded_token = loaded_token;
+                chrome.surface_size_token = size_token;
+                chrome.surface_size_on_host = size_on_host;
                 chrome.surface_bound = false;
                 owned_panel = null;
-                owned_native2 = null;
+                owned_native = null;
                 surf.handle = null;
 
                 const ratio = if (user_extent != null) USER_MAX_RATIO else MAX_IMAGE_RATIO;
                 const surf_size = resolveWebSlotSize(eff_size, edge, avail_w_dip, avail_h_dip, ratio);
-                self.attachVisual(slot_insp, loaded, null, edge, surf_size, ratio, false, avail_w_dip, avail_h_dip) catch |err| {
+                self.attachVisual(slot_insp, loaded, null, edge, surf_size, ratio, true, avail_w_dip, avail_h_dip) catch |err| {
+                    log.warn("applyUpdate(surface): attachVisual failed: {}", .{err});
                     chrome.releaseSurface();
                     return err;
                 };
+                log.info("applyUpdate(surface): SwapChainPanel attached (loaded_bound={})", .{chrome.surface_bound});
             },
         }
     }
@@ -3835,7 +4450,7 @@ test "parseSurfaceRequest: rejects malformed usage, edge, size, pid, handle, and
     try testing.expectError(error.ControlCharForbidden, parseSurfaceRequest(a, ctrl_req));
 }
 
-test "buildSurfaceFrameXaml: omits Background on SwapChainPanel and escapes captions" {
+test "buildSurfaceFrameXaml: creates SlotSurfaceHost without Background and escapes captions" {
     const a = testing.allocator;
     const edges = [_]Edge{ .right, .bottom };
     const captions = [_]?[]const u8{ null, "", "Keysynth <A&B>" };
@@ -3843,13 +4458,13 @@ test "buildSurfaceFrameXaml: omits Background on SwapChainPanel and escapes capt
         const x = try buildSurfaceFrameXaml(a, edge, cap);
         defer a.free(x);
 
-        const scp_start = std.mem.indexOf(u8, x, "<SwapChainPanel ") orelse return error.TestUnexpectedResult;
-        const scp_end = std.mem.indexOfPos(u8, x, scp_start, "/>") orelse return error.TestUnexpectedResult;
-        const scp_tag = x[scp_start .. scp_end + 2];
-        try testing.expect(std.mem.indexOf(u8, scp_tag, "x:Name=\"SlotSwapChainPanel\"") != null);
-        try testing.expect(std.mem.indexOf(u8, scp_tag, "AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\"") != null);
-        // SwapChainPanel MUST NEVER carry a Background attribute.
-        try testing.expect(std.mem.indexOf(u8, scp_tag, "Background") == null);
+        const host_start = std.mem.indexOf(u8, x, "<Grid x:Name=\"SlotSurfaceHost\"") orelse return error.TestUnexpectedResult;
+        const host_end = std.mem.indexOfPos(u8, x, host_start, "/>") orelse return error.TestUnexpectedResult;
+        const host_tag = x[host_start .. host_end + 2];
+        try testing.expect(std.mem.indexOf(u8, host_tag, "AutomationProperties.AutomationId=\"" ++ SURFACE_AUTOMATION_ID ++ "\"") != null);
+        try testing.expect(std.mem.indexOf(u8, host_tag, "Background") == null);
+        // SwapChainPanel is activated via RoActivateInstance rather than XamlReader.Load.
+        try testing.expect(std.mem.indexOf(u8, x, "<SwapChainPanel") == null);
 
         const thickness = if (edge == .right) "BorderThickness=\"1,0,0,0\"" else "BorderThickness=\"0,1,0,0\"";
         try testing.expect(std.mem.indexOf(u8, x, thickness) != null);
@@ -3857,11 +4472,12 @@ test "buildSurfaceFrameXaml: omits Background on SwapChainPanel and escapes capt
         if (cap != null and cap.?.len > 0) {
             try testing.expect(std.mem.indexOf(u8, x, "Text=\"Keysynth &lt;A&amp;B&gt;\"") != null);
             try testing.expect(std.mem.indexOf(u8, x, "Padding=\"10,6,36,6\"") != null);
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, x, "</Grid>"));
         } else {
             try testing.expect(std.mem.indexOf(u8, x, "<TextBlock") == null);
+            try testing.expectEqual(@as(usize, 0), std.mem.count(u8, x, "</Grid>"));
         }
         try testing.expectEqual(std.mem.count(u8, x, "<Border "), std.mem.count(u8, x, "</Border>"));
-        try testing.expectEqual(std.mem.count(u8, x, "<Grid "), std.mem.count(u8, x, "</Grid>"));
     };
 }
 
