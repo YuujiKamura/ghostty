@@ -2355,6 +2355,11 @@ fn resolvePathForOpening(
     self: *Surface,
     path: []const u8,
 ) Allocator.Error!?[]const u8 {
+    // UPSTREAM-SHARED-OK: URL dispatch happens after this check. Probing a
+    // scheme as a relative Windows filename can panic in faccessatW.
+    if (builtin.os.tag == .windows and std.mem.indexOfScalar(u8, path, ':') != null)
+        return null;
+
     if (!std.fs.path.isAbsolute(path)) {
         const terminal_pwd = self.io.terminal.getPwd() orelse {
             return null;

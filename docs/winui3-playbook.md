@@ -269,3 +269,26 @@ Check:
    - issue comments with code/test references
 4. Do not treat `com_native.zig` as bindgen truth.
 5. Prefer acceptance-backed evidence over architectural guesses.
+
+## Ctrl+Click and Unicode paths
+
+WinUI3 dispatches both OSC 8 and detected links through App.zig's
+`.open_url` worker. Keep shell activation off the XAML thread. For local
+drive URLs, decode percent escapes as UTF-8 before converting to UTF-16.
+In testing, PathCreateFromUrlW returned six code units for the escaped
+UTF-8 bytes of 日本. See the target tests in `src/apprt/winui3/open_url.zig`.
+Use OSC 8 or encode spaces as `%20` when a plain path's end is ambiguous.
+
+For a regression check, run this in PowerShell inside Ghostty from the
+checkout root, then Ctrl+Click each line. Both should open the checkout
+directory in Explorer. Also check a plain HTTPS link in the default browser.
+
+```powershell
+$uri = ([uri]$PWD.Path).AbsoluteUri
+Write-Host $uri
+Write-Host "`e]8;;$uri`e\Open checkout`e]8;;`e\"
+```
+
+A plain URL goes through `Surface.resolvePathForOpening` before dispatch.
+Probing a URL as a relative path caused an OBJECT_NAME_INVALID panic in
+Zig's Windows faccessatW. OSC 8 bypasses that filesystem check.

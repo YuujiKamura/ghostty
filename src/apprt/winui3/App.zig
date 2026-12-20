@@ -52,7 +52,7 @@ const tsf_logic = @import("tsf_logic.zig");
 const IpcServer = @import("ipc.zig");
 const watchdog_mod = @import("watchdog.zig");
 const cascade_detector_mod = @import("cascade_detector.zig");
-const internal_os = @import("../../os/main.zig");
+const open_url = @import("open_url.zig");
 
 /// IME coordinate caching system for Phase 3 stability improvements
 const IMECoordinateCache = struct {
@@ -2301,21 +2301,18 @@ pub fn performAction(
             }
         },
         .open_url => {
-            // Do NOT call internal_os.open() on the UI/DispatcherQueue thread.
-            // CreateProcessW (via rundll32) can block while DDE-negotiating with
-            // the default browser, freezing the XAML message loop.
-            // Offload to a background thread so the UI stays responsive.
+            // Shell handlers can block while negotiating with the browser.
             const alloc = self.core_app.alloc;
             const duped_url = try alloc.dupe(u8, value.url);
-            const kind = value.kind;
+            errdefer alloc.free(duped_url);
             const thread = try std.Thread.spawn(.{}, struct {
-                fn run(a: Allocator, k: apprt.action.OpenUrl.Kind, u: []const u8) void {
+                fn run(a: Allocator, u: []const u8) void {
                     defer a.free(u);
-                    internal_os.open(a, k, u) catch |err| {
+                    open_url.open(a, u) catch |err| {
                         log.warn("open_url failed err={}", .{err});
                     };
                 }
-            }.run, .{ alloc, kind, duped_url });
+            }.run, .{ alloc, duped_url });
             thread.detach();
             return true;
         },

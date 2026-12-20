@@ -3865,7 +3865,11 @@ pub fn default(alloc_gpa: Allocator) Allocator.Error!Config {
 
     // Add our default link for URL detection
     try result.link.links.append(alloc, .{
-        .regex = url.regex,
+        // UPSTREAM-SHARED-OK: Default links are compiled before WinUI3 receives click targets.
+        .regex = if (build_config.app_runtime == .winui3)
+            @import("../apprt/winui3/open_url.zig").drive_pattern ++ "|" ++ url.regex
+        else
+            url.regex,
         .action = .{ .open = {} },
         .highlight = .{ .hover_mods = inputpkg.ctrlOrSuper(.{}) },
     });

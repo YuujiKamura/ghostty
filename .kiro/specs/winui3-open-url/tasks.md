@@ -1,0 +1,4 @@
+- [x] Implement and test target conversion and matching.
+- [x] Build WinUI3 and verify shell activation with a Japanese folder containing a space.
+- [x] Verify automated Ctrl+Click in the built window for plain file URLs and OSC 8.
+- [ ] Pass contract and UI gates and verify HTTPS browser activation.
