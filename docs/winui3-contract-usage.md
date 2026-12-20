@@ -8,34 +8,18 @@
 pwsh -File .\scripts\winui3-contract-check.ps1 -Build
 ```
 
-出力:
-- `OVERALL: PASS/FAIL`
-- 詳細レポート: `tmp/winui3-contract-report.md`
-- 生成物差分: `tmp/winui3-artifact-diff.md`
+通常は Ghostty 単体でビルド、必須ファイル、COM の宣言と呼び出し、初期化順を検査する。
+結果は `tmp/winui3-contract-report.md` に出力する。ビルド失敗時は検査前に終了するため、終了コードも確認する。
 
-## 1.5 一発修正 + 判定
+## 参照プロジェクトとの比較（任意）
 
 ```powershell
-pwsh -File .\scripts\winui3-contract-run.ps1 -Fix -Build
+pwsh -File .\scripts\winui3-contract-check.ps1 -Build -RefRoot ..\winui3-reference
 ```
 
-`-Fix` は現在、次を自動適用する:
-- `create(...)` を `createWithIid(...)` に置換
-- TabView ハンドラ登録ブロックを Step8 後へ移動
-
-## 1.6 zig build への統合
-
-WinUI3 ビルド時に契約ワークフローを呼ぶ専用ステップ:
-
-```powershell
-zig build -Dapp-runtime=winui3 -Drenderer=d3d11 winui-contract
-```
-
-インストール + 契約チェックを直列実行:
-
-```powershell
-zig build -Dapp-runtime=winui3 -Drenderer=d3d11 install-winui-validated
-```
+`-RefRoot` を指定したときだけ、ビルド済みの参照先に必須の winmd が揃っているか検査し、
+`tmp/winui3-artifact-diff.md` を更新する。指定先や必須ファイルがなければ失敗する。
+通常の検査では過去の差分レポートを更新しない。
 
 ## 2. ログからIIDを機械抽出
 
@@ -48,7 +32,7 @@ pwsh -File .\scripts\winui3-extract-iids.ps1
 
 ## 2.5 Delegate IID 補助スクリプト（パス指定）
 
-`winui3-sync-delegate-iids.ps1` / `winui3-delegate-iid-check.ps1` / `winui3-inspect-event-params.ps1` は、固定絶対パスなしで使える。
+`winui3-sync-delegate-iids.ps1` / `winui3-delegate-iid-check.ps1` は、固定絶対パスなしで使える。
 
 - `-RepoRoot`: 対象リポジトリルート（省略時はスクリプト位置から自動解決）
 - `-ToolDir`: `winmd2zig` 実体ディレクトリ（`sync` と `inspect` で利用）
@@ -66,7 +50,7 @@ pwsh -File .\scripts\winui3-sync-delegate-iids.ps1 -Check `
 ## 3. 契約の編集場所
 
 - 契約定義: `contracts/winui-contract.json`
-  - `required_artifact_filenames`
+  - `required_artifact_filenames` と `artifact_paths`
   - `required_reference_filenames`
   - `source_must_contain`
   - `line_order_checks`

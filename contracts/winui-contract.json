@@ -1,5 +1,9 @@
 {
   "name": "winui3-host-contract",
+  "artifact_paths": {
+    "Microsoft.WindowsAppRuntime.Bootstrap.dll": "zig-out/bin/Microsoft.WindowsAppRuntime.Bootstrap.dll",
+    "ghostty.manifest": "dist/windows/ghostty.manifest"
+  },
   "required_artifact_filenames": [
     "Microsoft.WindowsAppRuntime.Bootstrap.dll",
     "ghostty.manifest"
@@ -12,8 +16,8 @@
   ],
   "source_must_contain": [
     {
-      "file": "src/apprt/winui3/delegate_runtime.zig",
-      "pattern": "delegate_iid"
+      "file": "src/apprt/winui3/com_generated.zig",
+      "pattern": "if (self.delegate_iid) |iid|"
     },
     {
       "file": "src/apprt/winui3/App.zig",
@@ -44,22 +48,30 @@
       "pattern": "pub const IApplicationFactory = gen.IApplicationFactory;"
     },
     {
-      "file": "src/apprt/winui3/com_runtime.zig",
-      "pattern": "IApplicationFactory.createInstance returns structured result"
+      "file": "src/apprt/winui3/com_generated.zig",
+      "pattern": "pub fn CreateInstance(self: *@This(), outer: ?*anyopaque) !struct { inner: ?*anyopaque, instance: *IInspectable }"
     },
     {
-      "file": "src/apprt/winui3/com_runtime.zig",
-      "pattern": "ITabView surface methods required by App are present"
+      "file": "src/apprt/winui3/App.zig",
+      "pattern": "try tab_view.?.AddTabCloseRequested("
     },
     {
-      "file": "src/apprt/winui3/com_runtime.zig",
-      "pattern": "delegate/event IID constants required by runtime are present"
+      "file": "src/apprt/winui3/App.zig",
+      "pattern": "try tab_view.?.AddAddTabButtonClick("
+    },
+    {
+      "file": "src/apprt/winui3/App.zig",
+      "pattern": "try tab_view.?.AddSelectionChanged("
+    },
+    {
+      "file": "src/apprt/winui3/com_generated.zig",
+      "pattern": "pub const IID_TypedEventHandler_TabCloseRequested = GUID"
     }
   ],
   "line_order_checks": [
     {
       "file": "src/apprt/winui3/App.zig",
-      "first_pattern": "Step 8: Create initial Surface and content.",
+      "first_pattern": "try self.createInitialSurfaceContent(tv);",
       "second_pattern": "try self.registerTabViewHandlers(tab_view);",
       "expectation": "first_before_second",
       "description": "Control tree creation should be completed before handler registration."

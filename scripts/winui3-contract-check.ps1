@@ -1,6 +1,6 @@
 param(
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
-    [string]$RefRoot = (Join-Path (Split-Path -Parent $PSScriptRoot) "..\winui3-reference"),
+    [ValidateNotNullOrEmpty()][string]$RefRoot,
     [string]$ContractPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "contracts\winui-contract.json"),
     [switch]$Build,
     [string]$OutReport = (Join-Path (Split-Path -Parent $PSScriptRoot) "tmp\winui3-contract-report.md")
@@ -10,16 +10,27 @@ $ErrorActionPreference = "Stop"
 
 if (-not (Test-Path -LiteralPath $ContractPath)) { throw "Contract not found: $ContractPath" }
 if (-not (Test-Path -LiteralPath $RepoRoot)) { throw "RepoRoot not found: $RepoRoot" }
-if (-not (Test-Path -LiteralPath $RefRoot)) { throw "RefRoot not found: $RefRoot" }
+if ($RefRoot -and -not (Test-Path -LiteralPath $RefRoot -PathType Container)) { throw "RefRoot not found: $RefRoot" }
 
 $contract = Get-Content -Raw -Path $ContractPath | ConvertFrom-Json
 
 if ($Build) {
     Push-Location $RepoRoot
+    $originalCache = $env:ZIG_GLOBAL_CACHE_DIR
     try {
+        # Zig 0.15 cannot relativize run-step inputs across Windows drives.
+        if ($IsWindows -and $originalCache -and [IO.Path]::GetPathRoot($originalCache) -ne $PWD.Drive.Root) {
+            $env:ZIG_GLOBAL_CACHE_DIR = if ([IO.Path]::GetPathRoot($HOME) -eq $PWD.Drive.Root) {
+                Join-Path $HOME ".zig-cache"
+            } else {
+                Join-Path $PWD ".zig-cache/global"
+            }
+        }
         zig build -Dapp-runtime=winui3 -Drenderer=d3d11 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "zig build failed ($LASTEXITCODE)" }
     }
     finally {
+        $env:ZIG_GLOBAL_CACHE_DIR = $originalCache
         Pop-Location
     }
 }
@@ -32,17 +43,14 @@ $refJson = Join-Path $tmpDir "ref-artifacts.json"
 $tgtJson = Join-Path $tmpDir "ghostty-artifacts.json"
 $diffMd = Join-Path $tmpDir "winui3-artifact-diff.md"
 
-pwsh -File (Join-Path $RepoRoot "scripts\winui3-capture-artifacts.ps1") -Root $RefRoot -OutFile $refJson | Out-Null
-pwsh -File (Join-Path $RepoRoot "scripts\winui3-capture-artifacts.ps1") -Root $RepoRoot -OutFile $tgtJson | Out-Null
-pwsh -File (Join-Path $RepoRoot "scripts\winui3-diff-artifacts.ps1") -ReferenceJson $refJson -TargetJson $tgtJson -OutReport $diffMd | Out-Null
-
-$ref = Get-Content -Raw -Path $refJson | ConvertFrom-Json
-$tgt = Get-Content -Raw -Path $tgtJson | ConvertFrom-Json
-
-$refNames = @{}
-foreach ($r in $ref) { $refNames[$r.RelativePath.Split('\')[-1].ToLowerInvariant()] = $true }
-$tgtNames = @{}
-foreach ($t in $tgt) { $tgtNames[$t.RelativePath.Split('\')[-1].ToLowerInvariant()] = $true }
+if ($RefRoot) {
+    & (Join-Path $PSScriptRoot "winui3-capture-artifacts.ps1") -Root $RepoRoot -OutFile $tgtJson
+    & (Join-Path $PSScriptRoot "winui3-capture-artifacts.ps1") -Root $RefRoot -OutFile $refJson
+    & (Join-Path $PSScriptRoot "winui3-diff-artifacts.ps1") -ReferenceJson $refJson -TargetJson $tgtJson -OutReport $diffMd
+    $ref = Get-Content -Raw -LiteralPath $refJson | ConvertFrom-Json
+    $refNames = @{}
+    foreach ($r in $ref) { $refNames[[IO.Path]::GetFileName($r.RelativePath)] = $true }
+}
 
 $results = @()
 
@@ -62,17 +70,24 @@ function Add-Result {
 }
 
 foreach ($name in $contract.required_artifact_filenames) {
-    $key = $name.ToLowerInvariant()
-    $ok = $tgtNames.ContainsKey($key)
+    $path = $contract.artifact_paths.$name
+    $ok = if ($path) {
+        Test-Path -LiteralPath (Join-Path $RepoRoot $path) -PathType Leaf
+    } else {
+        # Older custom contracts only specify filenames.
+        [bool](Get-ChildItem -LiteralPath $RepoRoot -Recurse -File -Filter $name | Select-Object -First 1)
+    }
     $detail = if ($ok) { "found" } else { "missing in target artifacts" }
     Add-Result -Category "artifact-target" -Item $name -Pass $ok -Detail $detail
 }
 
-foreach ($name in $contract.required_reference_filenames) {
-    $key = $name.ToLowerInvariant()
-    $ok = $refNames.ContainsKey($key)
-    $detail = if ($ok) { "found in reference" } else { "missing in reference build output" }
-    Add-Result -Category "artifact-reference" -Item $name -Pass $ok -Detail $detail
+if ($RefRoot) {
+    foreach ($name in $contract.required_reference_filenames) {
+        $key = $name.ToLowerInvariant()
+        $ok = $refNames.ContainsKey($key)
+        $detail = if ($ok) { "found in reference" } else { "missing in reference build output" }
+        Add-Result -Category "artifact-reference" -Item $name -Pass $ok -Detail $detail
+    }
 }
 
 foreach ($check in $contract.source_must_contain) {
@@ -122,10 +137,10 @@ $md += "# WinUI3 Contract Report"
 $md += ""
 $md += "- Contract: ``$ContractPath``"
 $md += "- Repo: ``$RepoRoot``"
-$md += "- Reference: ``$RefRoot``"
+if ($RefRoot) { $md += "- Reference: ``$RefRoot``" } else { $md += "- Reference comparison skipped (optional -RefRoot)" }
 $md += "- Overall: **$overall**"
 $md += "- Pass: **$passCount** / Fail: **$failCount**"
-$md += "- Artifact diff: ``$diffMd``"
+if ($RefRoot) { $md += "- Artifact diff: ``$diffMd``" }
 $md += ""
 $md += "## Checks"
 foreach ($r in $results) {

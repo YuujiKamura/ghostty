@@ -1,0 +1,1 @@
+- [x] Update the checker, contract and usage. Verify local build and positive and negative reference cases.
