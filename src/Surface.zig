@@ -3560,12 +3560,31 @@ fn encodeKey(
     return write_req;
 }
 
+fn sanitizeKeyEncodeOptsForPlatform(
+    opts: input.key_encode.Options,
+    comptime os_tag: std.Target.Os.Tag,
+) input.key_encode.Options {
+    var result = opts;
+    if (comptime os_tag == .windows) {
+        // UPSTREAM-SHARED-OK: In-box Windows ConPTY (conhost.exe) drops CSI-u
+        // (Kitty keyboard protocol) and modifyOtherKeys sequences on the input
+        // pipe, breaking Escape, Ctrl+C, Shift+Tab, Shift+Enter, and Alt+key
+        // in TUIs (e.g. Claude Code). Fall back to legacy encoding on Windows.
+        result.kitty_flags = .disabled;
+        result.modify_other_keys_state_2 = false;
+    }
+    return result;
+}
+
 fn encodeKeyOpts(self: *const Surface) input.key_encode.Options {
     self.renderer_state.mutex.lock();
     defer self.renderer_state.mutex.unlock();
     const t = &self.io.terminal;
 
-    var opts: input.key_encode.Options = .fromTerminal(t);
+    var opts: input.key_encode.Options = sanitizeKeyEncodeOptsForPlatform(
+        .fromTerminal(t),
+        builtin.os.tag,
+    );
     if (comptime builtin.os.tag != .macos) return opts;
 
     opts.macos_option_as_alt = self.config.macos_option_as_alt orelse detect: {
@@ -3858,10 +3877,10 @@ pub fn scrollCallback(
 
         // If we're in alternate screen with alternate scroll enabled, then
         // we convert to cursor keys. This only happens if we're:
-        // (1) alt screen (2) no explicit mouse reporting and (3) alt
+        // (1) alt screen (2) no active mouse reporting and (3) alt
         // scroll mode enabled.
         if (self.io.terminal.screens.active_key == .alternate and
-            self.io.terminal.flags.mouse_event == .none and
+            !self.isMouseReporting() and
             self.io.terminal.modes.get(.mouse_alternate_scroll))
         {
             if (y.delta != 0) {
@@ -3974,6 +3993,11 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
 /// Returns true if mouse reporting is enabled both in the config and
 /// the terminal state.
 fn isMouseReporting(self: *const Surface) bool {
+    // UPSTREAM-SHARED-OK: In-box Windows ConPTY (conhost.exe) drops SGR mouse
+    // sequences (CSI < ... M/m) and corrupts X10 mouse sequences into literal
+    // characters on the input pipe. Disabling mouse reporting on Windows lets
+    // normal scrollback and alternate-screen cursor-key scrolling work reliably.
+    if (comptime builtin.os.tag == .windows) return false;
     return self.config.mouse_reporting and
         self.io.terminal.flags.mouse_event != .none;
 }
@@ -7141,4 +7165,53 @@ test "Surface: posToViewport mapping contract" {
         terminal.point.Coordinate{ .x = 9, .y = 4 },
         posToViewportForSize(size, 10_000.0, 10_000.0),
     );
+}
+
+test "Surface: Windows ConPTY key encode fallback disables Kitty and modifyOtherKeys" {
+    const base: input.key_encode.Options = .{
+        .kitty_flags = .{ .disambiguate = true, .report_alternates = true },
+        .modify_other_keys_state_2 = true,
+    };
+
+    const win_opts = sanitizeKeyEncodeOptsForPlatform(base, .windows);
+    try std.testing.expectEqual(@as(u5, 0), win_opts.kitty_flags.int());
+    try std.testing.expect(!win_opts.modify_other_keys_state_2);
+
+    // Non-Windows platforms preserve Kitty and modifyOtherKeys flags.
+    const linux_opts = sanitizeKeyEncodeOptsForPlatform(base, .linux);
+    try std.testing.expectEqual(base.kitty_flags.int(), linux_opts.kitty_flags.int());
+    try std.testing.expect(linux_opts.modify_other_keys_state_2);
+
+    // Escape, Ctrl+C, and Shift+Tab must encode as legacy sequences on Windows
+    // so in-box ConPTY does not drop them.
+    var buf: [32]u8 = undefined;
+    {
+        var w: std.Io.Writer = .fixed(&buf);
+        try input.key_encode.encode(&w, .{
+            .action = .press,
+            .key = .escape,
+            .unshifted_codepoint = 0x1B,
+        }, win_opts);
+        try std.testing.expectEqualStrings("\x1b", w.buffered());
+    }
+    {
+        var w: std.Io.Writer = .fixed(&buf);
+        try input.key_encode.encode(&w, .{
+            .action = .press,
+            .key = .key_c,
+            .mods = .{ .ctrl = true },
+            .unshifted_codepoint = 'c',
+        }, win_opts);
+        try std.testing.expectEqualStrings("\x03", w.buffered());
+    }
+    {
+        var w: std.Io.Writer = .fixed(&buf);
+        try input.key_encode.encode(&w, .{
+            .action = .press,
+            .key = .tab,
+            .mods = .{ .shift = true },
+            .unshifted_codepoint = '\t',
+        }, win_opts);
+        try std.testing.expectEqualStrings("\x1b[Z", w.buffered());
+    }
 }

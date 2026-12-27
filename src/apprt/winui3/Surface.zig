@@ -256,14 +256,76 @@ pub fn Surface(comptime App: type) type {
             unshifted_codepoint: u21,
         };
 
+        const DEFAULT_SURFACE_WIDTH_DIP: u32 = 800;
+        const DEFAULT_SURFACE_HEIGHT_DIP: u32 = 600;
+        const SCROLLBAR_WIDTH_DIP: u32 = 17;
+        const TAB_BAR_CHROME_HEIGHT_DIP: u32 = 41; // 40 DIP TabView + 1 DIP top border
+
+        /// Compute the initial SwapChainPanel size (in DIPs) before starting
+        /// core_surface / ConPTY so CreatePseudoConsole opens at the actual
+        /// viewport dimensions instead of 800x600 (99x37), avoiding the
+        /// Windows ConPTY 0ms post-spawn ResizePseudoConsole race.
+        fn computeInitialSurfaceSize(
+            client_w_px: i32,
+            client_h_px: i32,
+            dpi: u32,
+            has_tab_bar: bool,
+        ) apprt.SurfaceSize {
+            if (client_w_px <= 0 or client_h_px <= 0) {
+                return .{ .width = DEFAULT_SURFACE_WIDTH_DIP, .height = DEFAULT_SURFACE_HEIGHT_DIP };
+            }
+            const scale: f64 = if (dpi > 0) @as(f64, @floatFromInt(dpi)) / 96.0 else 1.0;
+            const w_dip: u32 = @intFromFloat(@max(1.0, @floor(@as(f64, @floatFromInt(client_w_px)) / scale)));
+            const h_dip: u32 = @intFromFloat(@max(1.0, @floor(@as(f64, @floatFromInt(client_h_px)) / scale)));
+            const tab_chrome: u32 = if (has_tab_bar) TAB_BAR_CHROME_HEIGHT_DIP else 0;
+            const width = if (w_dip > SCROLLBAR_WIDTH_DIP + 80) w_dip - SCROLLBAR_WIDTH_DIP else w_dip;
+            const height = if (h_dip > tab_chrome + 80) h_dip - tab_chrome else h_dip;
+            return .{ .width = width, .height = height };
+        }
+
+        fn detectInitialSurfaceSize(app: *App) apprt.SurfaceSize {
+            // Prefer already-laid-out tab_content_grid dimensions (new tabs).
+            if (app.tab_content_grid) |tcg| {
+                if (tcg.queryInterface(com.IFrameworkElement)) |fe| {
+                    defer fe.release();
+                    const aw = fe.ActualWidth() catch 0.0;
+                    const ah = fe.ActualHeight() catch 0.0;
+                    if (aw > @as(f64, @floatFromInt(SCROLLBAR_WIDTH_DIP + 80)) and ah > 80.0) {
+                        const w_dip: u32 = @intFromFloat(@floor(aw));
+                        const h_dip: u32 = @intFromFloat(@floor(ah));
+                        return .{
+                            .width = w_dip - SCROLLBAR_WIDTH_DIP,
+                            .height = h_dip,
+                        };
+                    }
+                } else |_| {}
+            }
+            // Fall back to HWND client rect minus tab bar and scrollbar chrome (initial tab).
+            if (app.hwnd) |hwnd| {
+                var rect: os.RECT = .{};
+                if (os.GetClientRect(hwnd, &rect) != 0) {
+                    const dpi = os.GetDpiForWindow(hwnd);
+                    const has_tab_bar = app.tab_view != null or app.tab_content_grid != null;
+                    return computeInitialSurfaceSize(
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        dpi,
+                        has_tab_bar,
+                    );
+                }
+            }
+            return .{ .width = DEFAULT_SURFACE_WIDTH_DIP, .height = DEFAULT_SURFACE_HEIGHT_DIP };
+        }
+
         pub fn init(self: *Self, app: *App, core_app: *CoreApp, config: *const configpkg.Config, _profile_opt: ?profiles.Profile) !void {
             // TODO: Use _profile_opt for per-tab profile configuration when profile switching is implemented.
             _ = _profile_opt;
+            const initial_size = detectInitialSurfaceSize(app);
             self.* = .{
                 .app = app,
                 .core_surface = undefined,
                 .search_overlay = try SearchOverlay.init(self),
-                .size = .{ .width = 800, .height = 600 },
+                .size = initial_size,
                 .content_scale = .{ .x = 1.0, .y = 1.0 },
             };
 
@@ -2855,6 +2917,28 @@ pub fn Surface(comptime App: type) type {
         test "maybeNewSize: zero width and zero height both rejected" {
             const prev: apprt.SurfaceSize = .{ .width = 800, .height = 600 };
             try std.testing.expectEqual(@as(?apprt.SurfaceSize, null), maybeNewSize(prev, 0, 0));
+        }
+
+        test "computeInitialSurfaceSize: subtracts scrollbar and tab bar chrome in DIPs" {
+            // Maximized 1920x1048 client at 96 DPI (1.0x scale) matches live onSizeChanged (1903x1007).
+            const s1 = computeInitialSurfaceSize(1920, 1048, 96, true);
+            try std.testing.expectEqual(@as(u32, 1903), s1.width);
+            try std.testing.expectEqual(@as(u32, 1007), s1.height);
+
+            // 192 DPI (2.0x scale) converts physical pixels to DIPs before subtracting chrome.
+            const s2 = computeInitialSurfaceSize(3840, 2096, 192, true);
+            try std.testing.expectEqual(@as(u32, 1903), s2.width);
+            try std.testing.expectEqual(@as(u32, 1007), s2.height);
+
+            // Single-tab mode without tab bar keeps full height.
+            const s3 = computeInitialSurfaceSize(1920, 1048, 96, false);
+            try std.testing.expectEqual(@as(u32, 1903), s3.width);
+            try std.testing.expectEqual(@as(u32, 1048), s3.height);
+
+            // Invalid/minimized dimensions fall back to 800x600.
+            const s4 = computeInitialSurfaceSize(0, 0, 96, true);
+            try std.testing.expectEqual(@as(u32, 800), s4.width);
+            try std.testing.expectEqual(@as(u32, 600), s4.height);
         }
 
         test "maybeNewSize: non-zero dimensions accepted (different from prev)" {

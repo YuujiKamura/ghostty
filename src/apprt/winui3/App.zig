@@ -1532,19 +1532,10 @@ fn createInitialSurfaceContent(self: *App, tab_view: ?*com.ITabView) !void {
     }
     try self.updateSurfacesSnapshot();
 
-    if (self.hwnd) |hwnd| {
-        var rect: os.RECT = .{};
-        _ = os.GetClientRect(hwnd, &rect);
-        // Convert physical pixels to DIPs for STRETCH swap chain.
-        const dpi_init = os.GetDpiForWindow(hwnd);
-        const sc_init: f64 = @as(f64, @floatFromInt(dpi_init)) / 96.0;
-        const w: u32 = @intFromFloat(@as(f64, @floatFromInt(rect.right - rect.left)) / sc_init);
-        const h: u32 = @intFromFloat(@as(f64, @floatFromInt(rect.bottom - rect.top)) / sc_init);
-        if (w > 0 and h > 0) {
-            surface.updateSize(w, h);
-            log.info("initXaml step 8: synced surface size to {}x{} (DIP)", .{ w, h });
-        }
-    }
+    // Initial surface size is already derived from HWND/tab_content_grid inside
+    // Surface.init() before ConPTY spawns; XAML onSizeChanged refines it once
+    // layout completes.
+    log.info("initXaml step 8: initial surface size={}x{} (DIP)", .{ surface.size.width, surface.size.height });
 
     // Prefer outer_grid (slots + surface_grid) over bare SwapChainPanel.
     const panel: *winrt.IInspectable = surface.contentRoot() orelse return;

@@ -72,14 +72,8 @@ pub fn newTabWithProfile(
     }
     try self.updateSurfacesSnapshot();
 
-    // Sync surface size with actual HWND client area.
-    if (self.hwnd) |hwnd| {
-        var rect: os.RECT = .{};
-        _ = os.GetClientRect(hwnd, &rect);
-        const w: u32 = @intCast(@max(1, rect.right - rect.left));
-        const h: u32 = @intCast(@max(1, rect.bottom - rect.top));
-        if (w > 0 and h > 0) surface.updateSize(w, h);
-    }
+    // Initial surface size is derived from tab_content_grid / HWND inside
+    // Surface.init() before ConPTY spawns; XAML onSizeChanged refines it on layout.
 
     // Create TabViewItem and add to TabView.
     const tab_view = self.tab_view orelse return error.AppInitFailed;
