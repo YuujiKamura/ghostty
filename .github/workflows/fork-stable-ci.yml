@@ -11,7 +11,9 @@ jobs:
   # --- Windows Build (WinUI3 Focus) ---
   build-windows:
     name: Windows (WinUI3)
-    runs-on: windows-latest
+    runs-on: windows-2022
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,3 +73,31 @@ jobs:
           path: |
             zig-out-winui3/bin/
             zig-out-winui3/share/
+
+      - name: Package Rolling Release Zip
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $stage = "_release_pkg"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -Recurse -Force "zig-out-winui3/bin" "$stage/bin"
+          if (Test-Path "zig-out-winui3/share") { Copy-Item -Recurse -Force "zig-out-winui3/share" "$stage/share" }
+          Compress-Archive -Path "$stage/*" -DestinationPath "ghostty-winui3-x64.zip" -Force
+
+      - name: Publish Rolling Release (winui3-latest)
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "winui3-latest"
+          $sha = "${{ github.sha }}".Substring(0, 10)
+          $notes = "Rolling WinUI3 ReleaseFast build from main ($sha)."
+          gh release view $tag --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag ghostty-winui3-x64.zip --repo "${{ github.repository }}" --prerelease --title "Ghostty WinUI3 Latest" --notes $notes
+          } else {
+            gh release edit $tag --repo "${{ github.repository }}" --notes $notes
+            gh release upload $tag ghostty-winui3-x64.zip --repo "${{ github.repository }}" --clobber
+          }
