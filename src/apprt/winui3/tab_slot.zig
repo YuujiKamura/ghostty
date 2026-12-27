@@ -522,11 +522,13 @@ pub fn parseRequest(allocator: Allocator, req: []const u8) ParseError!ParsedRequ
 pub const ImagePayload = struct {
     /// One or more validated local image paths (1..MAX_IMAGE_PAGES), rendered top-to-bottom.
     paths_utf8: [][]u8,
+    pdf_utf8: ?[]u8 = null,
     caption_utf8: ?[]u8 = null,
 
     pub fn deinit(self: *ImagePayload, allocator: Allocator) void {
         for (self.paths_utf8) |p| allocator.free(p);
         allocator.free(self.paths_utf8);
+        if (self.pdf_utf8) |pdf| allocator.free(pdf);
         if (self.caption_utf8) |c| allocator.free(c);
         self.* = undefined;
     }
@@ -735,6 +737,7 @@ pub fn parseImageRequest(allocator: Allocator, req: []const u8) ParseImageError!
     const size_raw = it.next() orelse return error.InvalidImageUsage;
     const path_raw = std.mem.trim(u8, it.next() orelse return error.InvalidImageUsage, " \t\r\n");
     const caption_raw_opt = it.next();
+    const pdf_raw_opt = it.next();
     if (it.next() != null) return error.InvalidImageUsage;
 
     const edge = Edge.parse(edge_raw) orelse return error.InvalidEdge;
@@ -811,11 +814,25 @@ pub fn parseImageRequest(allocator: Allocator, req: []const u8) ParseImageError!
         }
     }
 
+    errdefer if (caption_opt) |caption| allocator.free(caption);
+    const pdf = if (pdf_raw_opt) |encoded| blk: {
+        const len = decoder.calcSizeForSlice(encoded) catch return error.InvalidBase64;
+        if (len < 7 or len > MAX_IMAGE_PATH_BYTES) return error.InvalidImageUsage;
+        const path = try allocator.alloc(u8, len);
+        errdefer allocator.free(path);
+        decoder.decode(path, encoded) catch return error.InvalidBase64;
+        if (!std.ascii.eqlIgnoreCase(path[len - 4 ..], ".pdf")) return error.InvalidImageUsage;
+        @memcpy(path[len - 4 ..], ".png");
+        try validateImagePath(path);
+        @memcpy(path[len - 4 ..], ".pdf");
+        break :blk path;
+    } else null;
     return .{
         .tab_selector = tab_sel,
         .edge = edge,
         .size = size,
         .image = .{
+            .pdf_utf8 = pdf,
             .paths_utf8 = owned_paths,
             .caption_utf8 = caption_opt,
         },
@@ -1911,6 +1928,10 @@ pub fn closeButtonXaml() []const u8 {
 pub const SlotChrome = struct {
     edge: Edge,
     slots: ?*SurfaceSlots = null,
+    pdf_utf8: ?[]u8 = null,
+    image_utf8: ?[]u8 = null,
+    pdf_label: ?*com.IContentControl = null,
+    image_label: ?*com.IContentControl = null,
     splitter: ?*winrt.IInspectable = null,
     splitter_panel: ?*com.IPanel = null,
     close: ?*winrt.IInspectable = null,
@@ -2037,7 +2058,19 @@ pub const SlotChrome = struct {
         self.surface_bound = false;
     }
 
+    fn clearPdf(self: *SlotChrome) void {
+        if (self.pdf_label) |label| label.release();
+        self.pdf_label = null;
+        if (self.image_label) |label| label.release();
+        self.image_label = null;
+        if (self.pdf_utf8) |pdf| std.heap.page_allocator.free(pdf);
+        self.pdf_utf8 = null;
+        if (self.image_utf8) |img| std.heap.page_allocator.free(img);
+        self.image_utf8 = null;
+    }
+
     fn deinit(self: *SlotChrome) void {
+        self.clearPdf();
         self.releaseWeb();
         self.releaseSurface();
         if (self.splitter_panel) |p| p.release();
@@ -2705,6 +2738,155 @@ fn onSplitterExited(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
     if (!chrome.dragging) setPanelBackground(chrome.splitter_panel, CHROME_IDLE);
 }
 
+extern "user32" fn GetActiveWindow() callconv(.winapi) ?os.HWND;
+extern "user32" fn GetForegroundWindow() callconv(.winapi) ?os.HWND;
+extern "shell32" fn ShellExecuteW(?*anyopaque, ?[*:0]const u16, [*:0]const u16, ?[*:0]const u16, ?[*:0]const u16, i32) callconv(.winapi) isize;
+extern "gdi32" fn DeleteObject(ho: ?*anyopaque) callconv(.winapi) os.BOOL;
+extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) os.BOOL;
+extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+
+const GdiplusStartupInput = extern struct {
+    version: u32 = 1,
+    debug_event_callback: ?*anyopaque = null,
+    suppress_background_thread: i32 = 0,
+    suppress_external_codecs: i32 = 0,
+};
+
+fn setLabelStatus(label_opt: ?*com.IContentControl, status: []const u8) void {
+    const label = label_opt orelse return;
+    const text = winrt.hstringRuntime(std.heap.page_allocator, status) catch return;
+    defer winrt.deleteHString(text);
+    const boxed = util.boxString(text) catch return;
+    defer _ = boxed.release();
+    label.SetContent(@ptrCast(boxed)) catch {};
+}
+
+fn copyImageToClipboard(path_utf8: []const u8) bool {
+    const hwnd = GetActiveWindow() orelse GetForegroundWindow() orelse return false;
+    var pid: os.DWORD = 0;
+    _ = os.GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != os.GetCurrentProcessId()) return false;
+
+    const mod = LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral("gdiplus.dll")) orelse return false;
+    defer _ = FreeLibrary(mod);
+
+    const StartupFn = *const fn (*usize, *const GdiplusStartupInput, ?*anyopaque) callconv(.winapi) i32;
+    const ShutdownFn = *const fn (usize) callconv(.winapi) void;
+    const CreateBitmapFn = *const fn ([*:0]const u16, *?*anyopaque) callconv(.winapi) i32;
+    const CreateHBitmapFn = *const fn (*anyopaque, *?*anyopaque, u32) callconv(.winapi) i32;
+    const DisposeImageFn = *const fn (*anyopaque) callconv(.winapi) i32;
+
+    const gdiplusStartup: StartupFn = @ptrCast(@alignCast(GetProcAddress(mod, "GdiplusStartup") orelse return false));
+    const gdiplusShutdown: ShutdownFn = @ptrCast(@alignCast(GetProcAddress(mod, "GdiplusShutdown") orelse return false));
+    const createBitmap: CreateBitmapFn = @ptrCast(@alignCast(GetProcAddress(mod, "GdipCreateBitmapFromFile") orelse return false));
+    const createHBitmap: CreateHBitmapFn = @ptrCast(@alignCast(GetProcAddress(mod, "GdipCreateHBITMAPFromBitmap") orelse return false));
+    const disposeImage: DisposeImageFn = @ptrCast(@alignCast(GetProcAddress(mod, "GdipDisposeImage") orelse return false));
+
+    var token: usize = 0;
+    const input = GdiplusStartupInput{};
+    if (gdiplusStartup(&token, &input, null) != 0) return false;
+    defer gdiplusShutdown(token);
+
+    const allocator = std.heap.page_allocator;
+    const norm = allocator.dupe(u8, path_utf8) catch return false;
+    defer allocator.free(norm);
+    for (norm) |*ch| {
+        if (ch.* == '/') ch.* = '\\';
+    }
+    const wide = std.unicode.utf8ToUtf16LeAllocZ(allocator, norm) catch return false;
+    defer allocator.free(wide);
+
+    var gp_bmp: ?*anyopaque = null;
+    if (createBitmap(wide.ptr, &gp_bmp) != 0 or gp_bmp == null) return false;
+    defer _ = disposeImage(gp_bmp.?);
+
+    var hbmp: ?*anyopaque = null;
+    if (createHBitmap(gp_bmp.?, &hbmp, 0xFFFFFFFF) != 0 or hbmp == null) return false;
+    var transferred = false;
+    defer if (!transferred) {
+        _ = DeleteObject(hbmp);
+    };
+
+    const cf_bitmap: os.UINT = 2;
+    if (os.OpenClipboard(hwnd) == 0) return false;
+    defer _ = os.CloseClipboard();
+    if (os.EmptyClipboard() == 0) return false;
+    transferred = os.SetClipboardData(cf_bitmap, hbmp) != null;
+    return transferred;
+}
+
+fn openInExplorer(path_utf8: []const u8) void {
+    const allocator = std.heap.page_allocator;
+    const norm = allocator.dupe(u8, path_utf8) catch return;
+    defer allocator.free(norm);
+    for (norm) |*ch| {
+        if (ch.* == '/') ch.* = '\\';
+    }
+    const arg = std.fmt.allocPrint(allocator, "/select,\"{s}\"", .{norm}) catch return;
+    defer allocator.free(arg);
+    const arg_w = std.unicode.utf8ToUtf16LeAllocZ(allocator, arg) catch return;
+    defer allocator.free(arg_w);
+    _ = ShellExecuteW(
+        null,
+        std.unicode.utf8ToUtf16LeStringLiteral("open"),
+        std.unicode.utf8ToUtf16LeStringLiteral("explorer.exe"),
+        arg_w.ptr,
+        null,
+        1,
+    );
+}
+
+fn onCopyImage(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    const img = chrome.image_utf8 orelse return;
+    const copied = copyImageToClipboard(img);
+    setLabelStatus(chrome.image_label, if (copied) "画像をコピーしました" else "画像コピー失敗");
+}
+
+fn onOpenFolder(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    const target = chrome.pdf_utf8 orelse chrome.image_utf8 orelse return;
+    openInExplorer(target);
+}
+
+fn onCopyPdf(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
+    const pdf = chrome.pdf_utf8 orelse return;
+    const copied = copyPdfToClipboard(pdf);
+    setLabelStatus(chrome.pdf_label, if (copied) "PDFをコピーしました" else "コピー失敗");
+}
+
+fn copyPdfToClipboard(pdf: []const u8) bool {
+    const hwnd = GetActiveWindow() orelse GetForegroundWindow() orelse return false;
+    var pid: os.DWORD = 0;
+    _ = os.GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != os.GetCurrentProcessId()) return false;
+
+    const allocator = std.heap.page_allocator;
+    const wide = std.unicode.utf8ToUtf16LeAlloc(allocator, pdf) catch return false;
+    defer allocator.free(wide);
+
+    // CF_HDROP stores a DROPFILES header followed by a double-NUL-terminated path list.
+    const cf_hdrop = 15;
+    const header_size = 20;
+    const size = header_size + (wide.len + 2) * 2;
+    const mem = os.GlobalAlloc(os.GMEM_MOVEABLE, size) orelse return false;
+    var transferred = false;
+    defer if (!transferred) {
+        _ = os.GlobalFree(mem);
+    };
+    const raw = os.GlobalLock(mem) orelse return false;
+    const bytes: [*]u8 = @ptrCast(raw);
+    @memset(bytes[0..size], 0);
+    std.mem.writeInt(u32, bytes[0..4], header_size, .little);
+    std.mem.writeInt(u32, bytes[16..20], 1, .little);
+    @memcpy(bytes[header_size..][0 .. wide.len * 2], std.mem.sliceAsBytes(wide));
+    _ = os.GlobalUnlock(mem);
+    if (os.OpenClipboard(hwnd) == 0) return false;
+    defer _ = os.CloseClipboard();
+    if (os.EmptyClipboard() == 0) return false;
+    transferred = os.SetClipboardData(cf_hdrop, mem) != null;
+    return transferred;
+}
+
 fn onCloseTapped(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
     const slots = chrome.slots orelse return;
     setPanelBackground(chrome.close_panel, CHROME_IDLE);
@@ -3005,6 +3187,7 @@ pub const SurfaceSlots = struct {
             }
         }
         // Whatever was shown before is replaced below.
+        self.chromeFor(edge).clearPdf();
         self.chromeFor(edge).releaseWeb();
         self.chromeFor(edge).releaseSurface();
         // A size the user picked by dragging the splitter wins over the
@@ -3030,7 +3213,7 @@ pub const SurfaceSlots = struct {
             .image => |img| {
                 const ratio = if (user_extent != null) USER_MAX_RATIO else MAX_IMAGE_RATIO;
                 const content_w = computeImageContentWidthDipWithRatio(edge, eff_size, avail_w_dip, ratio);
-                const built = try buildImageVisual(alloc, xaml_reader, edge, content_w, img);
+                const built = try buildImageVisual(alloc, xaml_reader, edge, content_w, img, self.chromeFor(edge));
                 defer _ = built.root.release();
                 errdefer if (built.stack_fe) |fe| fe.release();
 
@@ -3499,6 +3682,7 @@ fn buildImageVisual(
     edge: Edge,
     content_width_dip: f64,
     img: ImagePayload,
+    chrome: *SlotChrome,
 ) !BuiltImageVisual {
     if (img.paths_utf8.len == 0) return error.EmptyImagePath;
 
@@ -3506,7 +3690,25 @@ fn buildImageVisual(
     const frame_xaml = try buildImageFrameXaml(alloc, edge, img.paths_utf8.len, content_width_dip, img.caption_utf8);
     defer alloc.free(frame_xaml);
 
-    const frame_hstr = try winrt.hstringRuntime(alloc, frame_xaml);
+    const pdf_btn_xaml = if (img.pdf_utf8 != null)
+        "<Border x:Name=\"SlotCopyPdf\" Background=\"#2A3347\" Padding=\"10,7\" CornerRadius=\"4\" Margin=\"6,0,0,0\">" ++
+            "<ContentControl x:Name=\"SlotCopyPdfLabel\" Foreground=\"White\" Content=\"PDFをコピー\"/></Border>"
+    else
+        "";
+    const with_button = try std.fmt.allocPrint(
+        alloc,
+        "<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\">" ++
+            "<Grid.RowDefinitions><RowDefinition Height=\"*\"/><RowDefinition Height=\"Auto\"/></Grid.RowDefinitions>" ++
+            "{s}<StackPanel Grid.Row=\"1\" Orientation=\"Horizontal\" Background=\"#1C2230\" Padding=\"8,6\">" ++
+            "<Border x:Name=\"SlotCopyImage\" Background=\"#2A3347\" Padding=\"10,7\" CornerRadius=\"4\">" ++
+            "<ContentControl x:Name=\"SlotCopyImageLabel\" Foreground=\"White\" Content=\"画像をコピー\"/></Border>" ++
+            "<Border x:Name=\"SlotOpenFolder\" Background=\"#2A3347\" Padding=\"10,7\" CornerRadius=\"4\" Margin=\"6,0,0,0\">" ++
+            "<ContentControl Foreground=\"White\" Content=\"フォルダを開く\"/></Border>" ++
+            "{s}</StackPanel></Grid>",
+        .{ frame_xaml, pdf_btn_xaml },
+    );
+    defer alloc.free(with_button);
+    const frame_hstr = try winrt.hstringRuntime(alloc, with_button);
     defer winrt.deleteHString(frame_hstr);
 
     const frame_gen = try xaml_reader.load(frame_hstr);
@@ -3570,6 +3772,55 @@ fn buildImageVisual(
         try image_ctrl.SetSource(@ptrCast(img_source));
     }
 
+    chrome.clearPdf();
+    chrome.image_utf8 = try std.heap.page_allocator.dupe(u8, img.paths_utf8[0]);
+    {
+        const name = try winrt.hstring("SlotCopyImage");
+        defer winrt.deleteHString(name);
+        const raw = try frame_fe.FindName(name);
+        const item: *winrt.IInspectable = @ptrCast(@alignCast(raw));
+        defer _ = item.release();
+        const ui = try item.queryInterface(com.IUIElement);
+        defer ui.release();
+        const label_name = try winrt.hstring("SlotCopyImageLabel");
+        defer winrt.deleteHString(label_name);
+        const label_raw = try frame_fe.FindName(label_name);
+        const label_insp: *winrt.IInspectable = @ptrCast(@alignCast(label_raw));
+        defer _ = label_insp.release();
+        const label = try label_insp.queryInterface(com.IContentControl);
+        errdefer label.release();
+        try addPointerHandler(ui, .released, chrome, &onCopyImage);
+        chrome.image_label = label;
+    }
+    {
+        const name = try winrt.hstring("SlotOpenFolder");
+        defer winrt.deleteHString(name);
+        const raw = try frame_fe.FindName(name);
+        const item: *winrt.IInspectable = @ptrCast(@alignCast(raw));
+        defer _ = item.release();
+        const ui = try item.queryInterface(com.IUIElement);
+        defer ui.release();
+        try addPointerHandler(ui, .released, chrome, &onOpenFolder);
+    }
+    if (img.pdf_utf8) |pdf| {
+        const name = try winrt.hstring("SlotCopyPdf");
+        defer winrt.deleteHString(name);
+        const raw = try frame_fe.FindName(name);
+        const item: *winrt.IInspectable = @ptrCast(@alignCast(raw));
+        defer _ = item.release();
+        const ui = try item.queryInterface(com.IUIElement);
+        defer ui.release();
+        const label_name = try winrt.hstring("SlotCopyPdfLabel");
+        defer winrt.deleteHString(label_name);
+        const label_raw = try frame_fe.FindName(label_name);
+        const label_insp: *winrt.IInspectable = @ptrCast(@alignCast(label_raw));
+        defer _ = label_insp.release();
+        const label = try label_insp.queryInterface(com.IContentControl);
+        errdefer label.release();
+        try addPointerHandler(ui, .released, chrome, &onCopyPdf);
+        chrome.pdf_utf8 = try std.heap.page_allocator.dupe(u8, pdf);
+        chrome.pdf_label = label;
+    }
     return .{ .root = frame_insp, .stack_fe = stack_fe_opt };
 }
 
