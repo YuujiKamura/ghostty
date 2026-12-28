@@ -237,6 +237,7 @@ pub const KeyboardFocusTarget = enum {
 pub const SplitMode = split_view.Mode;
 
 test {
+    _ = tab_context_menu;
     _ = split_view;
     _ = tab_slot;
     _ = @import("web_cdp.zig");

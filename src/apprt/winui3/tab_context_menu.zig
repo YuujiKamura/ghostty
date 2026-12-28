@@ -49,26 +49,39 @@ pub fn formatPinnedLabelWithElapsed(buf: []u8, label: []const u8, elapsed_sec: u
     return std.fmt.bufPrintZ(buf, "{s} ({d}m)", .{ label, mins });
 }
 
-fn TabActionContext(comptime AppType: type) type {
+pub fn TabActionContext(comptime AppType: type) type {
     return struct {
         app: *AppType,
         tab_id: u64,
     };
 }
 
-fn InlineRenameContext(comptime AppType: type) type {
+pub fn InlineRenameContext(comptime AppType: type) type {
     return struct {
         app: *AppType,
         tab_id: u64,
         text_box: *com.ITextBox,
         finished: bool = false,
+        element: *com.IUIElement,
+        key: ?i64 = null,
+        lost: ?i64 = null,
+
+        pub fn dispose(self: *@This()) void {
+            self.finished = true;
+            if (self.key) |token| self.element.RemoveKeyDown(token) catch {};
+            if (self.lost) |token| self.element.RemoveLostFocus(token) catch {};
+            self.element.release();
+            self.text_box.release();
+            self.app.core_app.alloc.destroy(self);
+        }
 
         fn finish(self: *@This(), commit: bool) void {
             if (self.finished) return;
             self.finished = true;
-            defer self.text_box.release();
+            defer self.dispose();
 
             const surface = self.app.findSurfaceByTabId(self.tab_id) orelse return;
+            surface.rename_context = null;
             if (surface.closed) return;
             surface.is_renaming_label = false;
 
@@ -81,15 +94,15 @@ fn InlineRenameContext(comptime AppType: type) type {
                         defer alloc.free(utf8);
                         surface.setPinnedLabel(utf8);
                     } else |_| {
-                        surface.refreshPinnedLabelDisplay();
+                        surface.refreshTabHeaderNow();
                     }
                 } else |_| {
-                    surface.refreshPinnedLabelDisplay();
+                    surface.refreshTabHeaderNow();
                 }
             } else {
                 surface.refreshTabHeaderNow();
             }
-            input_runtime.focusKeyboardTarget(self.app);
+            if (self.app.activeSurface() == surface) input_runtime.focusKeyboardTarget(self.app);
         }
     };
 }
@@ -97,12 +110,13 @@ fn InlineRenameContext(comptime AppType: type) type {
 /// Attach a WinUI3 MenuFlyout (ContextFlyout) to a TabViewItem so users can
 /// right-click any tab to set/clear its project/role label or reset its timer.
 pub fn attach(app: anytype, surface: anytype, tvi_inspectable: *winrt.IInspectable) void {
-    attachImpl(app, surface.tab_id, tvi_inspectable) catch |err| {
+    surface.menu_context = .{ .app = app, .tab_id = surface.tab_id };
+    attachImpl(app, &surface.menu_context.?, tvi_inspectable) catch |err| {
         log.warn("tab_context_menu: attach failed for tab_id={}: {}", .{ surface.tab_id, err });
     };
 }
 
-fn attachImpl(app: anytype, tab_id: u64, tvi_inspectable: *winrt.IInspectable) !void {
+fn attachImpl(app: anytype, ctx: anytype, tvi_inspectable: *winrt.IInspectable) !void {
     const AppType = @TypeOf(app.*);
     const Ctx = TabActionContext(AppType);
     const alloc = app.core_app.alloc;
@@ -115,9 +129,6 @@ fn attachImpl(app: anytype, tab_id: u64, tvi_inspectable: *winrt.IInspectable) !
     defer flyout.release();
     const items = try flyout.Items();
     defer items.release();
-
-    const ctx = try alloc.create(Ctx);
-    ctx.* = .{ .app = app, .tab_id = tab_id };
 
     const Handler = gen.RoutedEventHandlerImpl(Ctx, *const fn (*Ctx, ?*anyopaque, ?*anyopaque) void);
 
@@ -191,6 +202,14 @@ fn beginInlineRenameImpl(app: anytype, tab_id: u64) !void {
 
     const surface = app.findSurfaceByTabId(tab_id) orelse return;
     if (surface.closed or surface.is_renaming_label) return;
+    for (app.surfaces.items, 0..) |candidate, idx| {
+        if (candidate == surface and idx != app.active_surface_idx) {
+            const tv = app.tab_view orelse return;
+            try tv.SetSelectedIndex(@intCast(idx));
+            break;
+        }
+    }
+    if (app.activeSurface() != surface) return;
     const tvi_insp = surface.tab_view_item_inspectable orelse return;
 
     const tb_class = try winrt.hstring("Microsoft.UI.Xaml.Controls.TextBox");
@@ -199,7 +218,7 @@ fn beginInlineRenameImpl(app: anytype, tab_id: u64) !void {
     defer _ = tb_insp.release();
 
     const tb = try tb_insp.queryInterface(com.ITextBox);
-    errdefer tb.release();
+    defer tb.release();
 
     if (tb_insp.queryInterface(com.IFrameworkElement)) |fe| {
         defer fe.release();
@@ -211,19 +230,29 @@ fn beginInlineRenameImpl(app: anytype, tab_id: u64) !void {
     defer winrt.deleteHString(init_hstr);
     try tb.SetText(init_hstr);
 
+    const tb_ue = try tb_insp.queryInterface(com.IUIElement);
+    defer tb_ue.release();
+    const tvi = try tvi_insp.queryInterface(com.ITabViewItem);
+    defer tvi.release();
     const ctx = try alloc.create(RenameCtx);
+    _ = tb.lpVtbl.AddRef(@ptrCast(tb));
+    _ = tb_ue.lpVtbl.AddRef(@ptrCast(tb_ue));
     ctx.* = .{
         .app = app,
         .tab_id = tab_id,
         .text_box = tb,
+        .element = tb_ue,
     };
 
+    errdefer if (surface.rename_context == ctx) surface.cancelRename();
+    surface.rename_context = ctx;
     const KeyDelegate = gen.KeyEventHandlerImpl(RenameCtx, *const fn (*RenameCtx, ?*anyopaque, ?*anyopaque) void);
     const LostFocusDelegate = gen.RoutedEventHandlerImpl(RenameCtx, *const fn (*RenameCtx, ?*anyopaque, ?*anyopaque) void);
 
     const onKeyDown = struct {
         fn f(c: *RenameCtx, _: ?*anyopaque, args: ?*anyopaque) void {
             const ea: *com.IKeyRoutedEventArgs = @ptrCast(@alignCast(args orelse return));
+            if ((ea.OriginalKey() catch return) == 0xe5) return; // VK_PROCESSKEY
             const vk = ea.Key() catch return;
             if (vk == VK_RETURN) {
                 ea.SetHandled(true) catch {};
@@ -241,23 +270,19 @@ fn beginInlineRenameImpl(app: anytype, tab_id: u64) !void {
         }
     }.f;
 
-    const tb_ue = try tb_insp.queryInterface(com.IUIElement);
-    defer tb_ue.release();
     const key_handler = try KeyDelegate.createWithIid(alloc, ctx, &onKeyDown, &com.IID_KeyEventHandler);
     defer key_handler.release();
-    _ = try tb_ue.AddKeyDown(key_handler.comPtr());
+    ctx.key = try tb_ue.AddKeyDown(key_handler.comPtr());
 
     const lost_handler = try LostFocusDelegate.createWithIid(alloc, ctx, &onLostFocus, &com.IID_RoutedEventHandler);
     defer lost_handler.release();
-    _ = try tb_ue.AddLostFocus(lost_handler.comPtr());
+    ctx.lost = try tb_ue.AddLostFocus(lost_handler.comPtr());
 
     surface.is_renaming_label = true;
 
-    const tvi = try tvi_insp.queryInterface(com.ITabViewItem);
-    defer tvi.release();
     try tvi.SetHeader(@ptrCast(tb_insp));
 
-    _ = tb_ue.focus(com.FocusState.Programmatic) catch {};
+    if (!try tb_ue.focus(com.FocusState.Programmatic)) return error.FocusFailed;
     tb.SelectAll() catch {};
 }
 

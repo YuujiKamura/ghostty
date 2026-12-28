@@ -145,6 +145,9 @@ pub fn Surface(comptime App: type) type {
         started_ms: i64 = 0,
         /// True while the user is editing the tab label inline via a Header TextBox.
         is_renaming_label: bool = false,
+        menu_context: ?tab_context_menu.TabActionContext(App) = null,
+        rename_context: ?*tab_context_menu.InlineRenameContext(App) = null,
+
         /// Fixed buffer for short titles (avoids heap allocation on hot path).
         title_static_buf: [256]u8 = undefined,
         /// Fixed buffer for UTF-16 conversion of display titles (avoids heap allocation).
@@ -668,7 +671,16 @@ pub fn Surface(comptime App: type) type {
             }
         }
 
+        pub fn cancelRename(self: *Self) void {
+            if (self.rename_context) |ctx| {
+                self.rename_context = null;
+                self.is_renaming_label = false;
+                ctx.dispose();
+            }
+        }
+
         pub fn deinit(self: *Self) void {
+            self.cancelRename();
             self.search_overlay.deinit();
             // Stop the renderer/IO threads FIRST by tearing down core_surface.
             // This joins the renderer thread, ensuring no further bindSwapChain
@@ -708,6 +720,7 @@ pub fn Surface(comptime App: type) type {
         /// often in split view where the closed tab was on screen).
         /// Idempotent: tokens are zeroed, so the later call is a no-op.
         pub fn detachXamlHandlersOnUiThread(self: *Self) void {
+            self.cancelRename();
             self.slots.detachOnUiThread();
             self.unregisterXamlEventHandlers();
         }
@@ -1310,7 +1323,7 @@ pub fn Surface(comptime App: type) type {
 
             // Cleared: clear automatic role accent and immediately restore normal OSC title display.
             self.applyRoleAccentForPinnedLabel("");
-            self.pushNormalTabHeader(self.title orelse "Terminal");
+            if (!self.is_renaming_label) self.pushNormalTabHeader(self.title orelse "Terminal");
         }
 
         /// Reset this tab's elapsed runtime counter to 0m and refresh header if labeled.

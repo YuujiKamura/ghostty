@@ -32,6 +32,7 @@ pub fn setupNativeInputWindows(self: anytype, subclass_proc: os.SUBCLASSPROC) vo
 /// Focus the appropriate target based on keyboard_focus_target setting.
 /// Returns true if focus was successfully set.
 fn focusCurrentTarget(self: anytype) bool {
+    if (self.activeSurface()) |s| if (s.is_renaming_label) return false;
     return switch (self.keyboard_focus_target) {
         .xaml_surface => blk: {
             if (self.activeSurface()) |surface| {
@@ -55,6 +56,7 @@ pub fn ensureInputFocus(self: anytype) void {
     // Window activation: if a web preview had the keyboard when the window
     // was left, give it back there instead of to the terminal.
     if (self.activeSurface()) |surface| {
+        if (surface.is_renaming_label) return;
         if (surface.slots.refocusWebIfFocused()) return;
     }
     _ = focusCurrentTarget(self);
