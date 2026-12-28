@@ -2762,11 +2762,15 @@ fn setLabelStatus(label_opt: ?*com.IContentControl, status: []const u8) void {
     label.SetContent(@ptrCast(boxed)) catch {};
 }
 
-fn copyImageToClipboard(path_utf8: []const u8) bool {
-    const hwnd = GetActiveWindow() orelse GetForegroundWindow() orelse return false;
+fn clipboardOwnerHwnd() ?os.HWND {
+    const hwnd = GetActiveWindow() orelse GetForegroundWindow() orelse return null;
     var pid: os.DWORD = 0;
     _ = os.GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != os.GetCurrentProcessId()) return false;
+    return if (pid == os.GetCurrentProcessId()) hwnd else null;
+}
+
+fn copyImageToClipboard(path_utf8: []const u8) bool {
+    const hwnd = clipboardOwnerHwnd();
 
     const mod = LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral("gdiplus.dll")) orelse return false;
     defer _ = FreeLibrary(mod);
@@ -2817,6 +2821,10 @@ fn copyImageToClipboard(path_utf8: []const u8) bool {
 }
 
 fn openInExplorer(path_utf8: []const u8) void {
+    if (std.mem.indexOfScalar(u8, path_utf8, '"') != null) {
+        log.warn("tab_slot: openInExplorer rejected path containing quote", .{});
+        return;
+    }
     const allocator = std.heap.page_allocator;
     const norm = allocator.dupe(u8, path_utf8) catch return;
     defer allocator.free(norm);
@@ -2827,7 +2835,7 @@ fn openInExplorer(path_utf8: []const u8) void {
     defer allocator.free(arg);
     const arg_w = std.unicode.utf8ToUtf16LeAllocZ(allocator, arg) catch return;
     defer allocator.free(arg_w);
-    _ = ShellExecuteW(
+    const rc = ShellExecuteW(
         null,
         std.unicode.utf8ToUtf16LeStringLiteral("open"),
         std.unicode.utf8ToUtf16LeStringLiteral("explorer.exe"),
@@ -2835,6 +2843,9 @@ fn openInExplorer(path_utf8: []const u8) void {
         null,
         1,
     );
+    if (rc <= 32) {
+        log.warn("tab_slot: openInExplorer ShellExecuteW failed rc={d} path={s}", .{ rc, norm });
+    }
 }
 
 fn onCopyImage(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
@@ -2855,13 +2866,15 @@ fn onCopyPdf(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
 }
 
 fn copyPdfToClipboard(pdf: []const u8) bool {
-    const hwnd = GetActiveWindow() orelse GetForegroundWindow() orelse return false;
-    var pid: os.DWORD = 0;
-    _ = os.GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != os.GetCurrentProcessId()) return false;
+    const hwnd = clipboardOwnerHwnd();
 
     const allocator = std.heap.page_allocator;
-    const wide = std.unicode.utf8ToUtf16LeAlloc(allocator, pdf) catch return false;
+    const norm = allocator.dupe(u8, pdf) catch return false;
+    defer allocator.free(norm);
+    for (norm) |*ch| {
+        if (ch.* == '/') ch.* = '\\';
+    }
+    const wide = std.unicode.utf8ToUtf16LeAlloc(allocator, norm) catch return false;
     defer allocator.free(wide);
 
     // CF_HDROP stores a DROPFILES header followed by a double-NUL-terminated path list.
@@ -3536,6 +3549,7 @@ pub const SurfaceSlots = struct {
             .right => self.right_slot,
             .bottom => self.bottom_slot,
         } orelse return;
+        self.chromeFor(edge).clearPdf();
         self.chromeFor(edge).releaseWeb();
         self.chromeFor(edge).releaseSurface();
 
