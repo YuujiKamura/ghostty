@@ -24,6 +24,7 @@ pub fn Surface(comptime App: type) type {
         const os = @import("os.zig");
         const tsf_logic = @import("tsf_logic.zig");
         const tab_slot = @import("tab_slot.zig");
+        const tab_context_menu = @import("tab_context_menu.zig");
 
         const SearchOverlay = @import("SearchOverlay_generic.zig").SearchOverlay(Self);
 
@@ -136,10 +137,14 @@ pub fn Surface(comptime App: type) type {
         title: ?[:0]const u8 = null,
         /// True when `title` is heap-allocated and must be freed.
         title_is_heap: bool = false,
-        /// Optional pinned tab header label (`SET_TAB_LABEL`). While set, OSC 0/2
-        /// title updates keep `title` fresh internally without overwriting the
-        /// TabViewItem header text. Heap-allocated via `app.core_app.alloc`.
+        /// Optional pinned tab header label (`SET_TAB_LABEL` or user right-click).
+        /// While set, OSC 0/2 title updates keep `title` fresh internally without
+        /// overwriting the TabViewItem header text. Heap-allocated via `app.core_app.alloc`.
         pinned_label: ?[:0]const u8 = null,
+        /// Monotonic start timestamp (ms) used to display elapsed uptime alongside pinned_label.
+        started_ms: i64 = 0,
+        /// True while the user is editing the tab label inline via a Header TextBox.
+        is_renaming_label: bool = false,
         /// Fixed buffer for short titles (avoids heap allocation on hot path).
         title_static_buf: [256]u8 = undefined,
         /// Fixed buffer for UTF-16 conversion of display titles (avoids heap allocation).
@@ -327,6 +332,7 @@ pub fn Surface(comptime App: type) type {
                 .search_overlay = try SearchOverlay.init(self),
                 .size = initial_size,
                 .content_scale = .{ .x = 1.0, .y = 1.0 },
+                .started_ms = std.time.milliTimestamp(),
             };
 
             // Update content scale from DPI
@@ -1272,12 +1278,12 @@ pub fn Surface(comptime App: type) type {
             // While a pinned label (`SET_TAB_LABEL`) is active, keep `self.title`
             // updated for CP queries / future `clear`, but do NOT overwrite the
             // TabViewItem header.
-            if (self.pinned_label != null) return;
+            if (self.pinned_label != null or self.is_renaming_label) return;
 
             self.pushNormalTabHeader(title);
         }
 
-        /// Set or clear the pinned tab header label (`SET_TAB_LABEL`).
+        /// Set or clear the pinned tab header label (`SET_TAB_LABEL` or user right-click).
         /// Must be called on the UI STA thread.
         pub fn setPinnedLabel(self: *Self, label_opt: ?[]const u8) void {
             const alloc = self.app.core_app.alloc;
@@ -1295,13 +1301,53 @@ pub fn Surface(comptime App: type) type {
                         log.warn("setPinnedLabel: failed to allocate label copy (len={})", .{trimmed.len});
                         return;
                     };
-                    self.applyTabHeaderDisplay(self.pinned_label.?);
+                    if (self.started_ms == 0) self.started_ms = std.time.milliTimestamp();
+                    self.applyRoleAccentForPinnedLabel(trimmed);
+                    self.refreshPinnedLabelDisplay();
                     return;
                 }
             }
 
-            // Cleared: immediately restore normal OSC title display.
+            // Cleared: clear automatic role accent and immediately restore normal OSC title display.
+            self.applyRoleAccentForPinnedLabel("");
             self.pushNormalTabHeader(self.title orelse "Terminal");
+        }
+
+        /// Reset this tab's elapsed runtime counter to 0m and refresh header if labeled.
+        pub fn resetElapsedTimer(self: *Self) void {
+            self.started_ms = std.time.milliTimestamp();
+            self.last_display_title_len = 0;
+            self.refreshPinnedLabelDisplay();
+        }
+
+        /// Refresh the pinned header display (`<label> (<elapsed>)`). Safe to call
+        /// periodically on the UI thread; no-ops unless the formatted text changed.
+        pub fn refreshPinnedLabelDisplay(self: *Self) void {
+            if (self.is_renaming_label) return;
+            const label = self.pinned_label orelse return;
+            const now_ms = std.time.milliTimestamp();
+            const elapsed_ms: i64 = if (self.started_ms > 0 and now_ms > self.started_ms) now_ms - self.started_ms else 0;
+            const elapsed_sec: u64 = @intCast(@divTrunc(elapsed_ms, 1000));
+            var buf: [384]u8 = undefined;
+            const formatted = tab_context_menu.formatPinnedLabelWithElapsed(&buf, label, elapsed_sec) catch label;
+            self.applyTabHeaderDisplay(formatted);
+        }
+
+        /// Restore the current tab header immediately (e.g. after canceling inline rename).
+        pub fn refreshTabHeaderNow(self: *Self) void {
+            self.last_display_title_len = 0;
+            if (self.pinned_label != null) {
+                self.refreshPinnedLabelDisplay();
+            } else {
+                self.pushNormalTabHeader(self.title orelse "Terminal");
+            }
+        }
+
+        fn applyRoleAccentForPinnedLabel(self: *Self, label: []const u8) void {
+            const argb = tab_context_menu.accentColorForLabel(label);
+            if (self.app.findTabIndexBySurface(self)) |idx| {
+                self.app.applyTabAccent(idx, argb);
+            }
         }
 
         fn pushNormalTabHeader(self: *Self, title: [:0]const u8) void {

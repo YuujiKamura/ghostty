@@ -10,6 +10,7 @@ const tab_index = @import("tab_index.zig");
 const split_view = @import("split_view.zig");
 const input_runtime = @import("input_runtime.zig");
 const surface_binding = @import("surface_binding.zig");
+const tab_context_menu = @import("tab_context_menu.zig");
 const profiles = @import("profiles.zig"); // Added import for profiles
 
 const log = std.log.scoped(.winui3);
@@ -109,6 +110,7 @@ pub fn newTabWithProfile(
 
     // Store the IInspectable reference on the surface for later title updates.
     surface.tab_view_item_inspectable = tvi_inspectable;
+    tab_context_menu.attach(self, surface, tvi_inspectable);
 
     // Re-apply the initial title through setTabTitle so that the CP tab ID
     // prefix is added when control plane is active.

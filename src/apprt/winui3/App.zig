@@ -34,6 +34,7 @@ const profile_menu = @import("profile_menu.zig");
 const tab_index = @import("tab_index.zig");
 const split_view = @import("split_view.zig");
 const tab_slot = @import("tab_slot.zig");
+const tab_context_menu = @import("tab_context_menu.zig");
 const session_restore = @import("session_restore.zig");
 const renderer_perf = @import("../../renderer/perf.zig");
 const tab_manager = @import("tab_manager.zig");
@@ -1572,6 +1573,7 @@ fn createInitialSurfaceContent(self: *App, tab_view: ?*com.ITabView) !void {
         defer tab_items_guard.deinit();
         try tab_items_guard.get().append(@ptrCast(tvi_inspectable));
         surface.tab_view_item_inspectable = tvi_inspectable;
+        tab_context_menu.attach(self, surface, tvi_inspectable);
 
         const items_size = try tab_items_guard.get().getSize();
         log.info("initXaml step 8: TabViewItem appended, TabItems.size={}", .{items_size});
@@ -2765,11 +2767,20 @@ fn ensureXamlReader(self: *App) !*com.IXamlReaderStatics {
     return statics;
 }
 
-fn findSurfaceByTabId(self: *App, tab_id: u64) ?*Surface {
+pub fn findSurfaceByTabId(self: *App, tab_id: u64) ?*Surface {
     self.surfaces_mutex.lock();
     defer self.surfaces_mutex.unlock();
     for (self.surfaces_snapshot) |s| {
         if (s.tab_id == tab_id) return s;
+    }
+    return null;
+}
+
+pub fn findTabIndexBySurface(self: *App, target: *Surface) ?usize {
+    self.surfaces_mutex.lock();
+    defer self.surfaces_mutex.unlock();
+    for (self.surfaces_snapshot, 0..) |s, i| {
+        if (s == target) return i;
     }
     return null;
 }
@@ -3911,6 +3922,10 @@ fn handleTimer(self: *App, hwnd: os.HWND, wparam: os.WPARAM) os.LRESULT {
         },
         HEARTBEAT_TIMER_ID => {
             if (self.control_plane) |cp| cp.pollWebCDP();
+            // Refresh elapsed-time display for tabs with a pinned project/role label.
+            for (self.surfaces_snapshot) |s| {
+                if (!s.closed and s.pinned_label != null) s.refreshPinnedLabelDisplay();
+            }
             // UI-thread heartbeat: we're alive — stamp timestamp and clear
             // the stall-reported latch so a future re-stall can re-fire.
             const ts = std.time.nanoTimestamp();
