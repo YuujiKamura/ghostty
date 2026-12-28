@@ -3062,8 +3062,11 @@ fn controlPlaneCaptureState(ctx: *anyopaque, allocator: Allocator, tab_idx: ?usi
             return error.RendererLocked;
         },
     };
+    const title_val = s.copyHeaderTitle(allocator) catch null;
+    errdefer if (title_val) |t| allocator.free(t);
     return .{
         .pwd = pwd_val,
+        .title = title_val,
         .has_selection = has_selection,
         .at_prompt = at_prompt,
         .tab_count = self.countSurfaces(),
@@ -3581,7 +3584,7 @@ fn setWindowTitle(self: *App, title: [:0]const u8) void {
 
 pub fn syncWindowTitleToActiveSurface(self: *App) void {
     const title = if (self.activeSurface()) |surface|
-        (surface.getTitle() orelse "Ghostty")
+        (surface.getHeaderTitle() orelse "Ghostty")
     else
         "Ghostty";
     self.setWindowTitleWithSession(title);
@@ -3879,6 +3882,9 @@ pub fn handleWndProcMessage(self: *App, hwnd: os.HWND, msg: os.UINT, wparam: os.
                 .set_tab_accent => {
                     const tab_idx: usize = param >> 32;
                     const argb: u32 = @truncate(param);
+                    if (self.getSurface(tab_idx)) |surface| {
+                        surface.explicit_tab_accent = (argb != 0);
+                    }
                     self.applyTabAccent(tab_idx, argb);
                 },
                 .drain_tab_slots => {
@@ -3924,8 +3930,25 @@ fn handleTimer(self: *App, hwnd: os.HWND, wparam: os.WPARAM) os.LRESULT {
         HEARTBEAT_TIMER_ID => {
             if (self.control_plane) |cp| cp.pollWebCDP();
             // Refresh elapsed-time display for tabs with a pinned project/role label.
-            for (self.surfaces_snapshot) |s| {
-                if (!s.closed and s.pinned_label != null) s.refreshPinnedLabelDisplay();
+            // Snapshot tab IDs under surfaces_mutex first so XAML re-entrancy
+            // inside refreshPinnedLabelDisplay cannot invalidate surfaces_snapshot.
+            var tab_ids_buf: [64]u64 = undefined;
+            var tab_id_count: usize = 0;
+            {
+                self.surfaces_mutex.lock();
+                defer self.surfaces_mutex.unlock();
+                for (self.surfaces_snapshot) |s| {
+                    if (tab_id_count >= tab_ids_buf.len) break;
+                    if (!s.closed and s.pinned_label != null) {
+                        tab_ids_buf[tab_id_count] = s.tab_id;
+                        tab_id_count += 1;
+                    }
+                }
+            }
+            for (tab_ids_buf[0..tab_id_count]) |tid| {
+                if (self.findSurfaceByTabId(tid)) |s| {
+                    if (!s.closed and s.pinned_label != null) s.refreshPinnedLabelDisplay();
+                }
             }
             // UI-thread heartbeat: we're alive — stamp timestamp and clear
             // the stall-reported latch so a future re-stall can re-fire.

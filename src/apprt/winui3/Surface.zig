@@ -143,6 +143,11 @@ pub fn Surface(comptime App: type) type {
         pinned_label: ?[:0]const u8 = null,
         /// Monotonic start timestamp (ms) used to display elapsed uptime alongside pinned_label.
         started_ms: i64 = 0,
+        /// True when an explicit tab accent color was set via CP `SET_TAB_ACCENT`.
+        /// Automatic role accents from `pinned_label` must not overwrite or clear it.
+        explicit_tab_accent: bool = false,
+        /// Protects `title` and `pinned_label` for cross-thread CP reads.
+        title_mutex: std.Thread.Mutex = .{},
         /// True while the user is editing the tab label inline via a Header TextBox.
         is_renaming_label: bool = false,
         menu_context: ?tab_context_menu.TabActionContext(App) = null,
@@ -952,6 +957,8 @@ pub fn Surface(comptime App: type) type {
         /// uses it as the only `defer` cleanup so the test cannot drift away
         /// from production semantics when fields are added later.
         fn deinitTitleOnly(self: *Self, alloc: std.mem.Allocator) void {
+            self.title_mutex.lock();
+            defer self.title_mutex.unlock();
             if (self.title_is_heap) {
                 if (self.title) |t| {
                     // title_is_heap means it was allocated with dupeZ; cast
@@ -1012,6 +1019,15 @@ pub fn Surface(comptime App: type) type {
         /// otherwise the live OSC surface title.
         pub fn getHeaderTitle(self: *const Self) ?[:0]const u8 {
             return self.pinned_label orelse self.title;
+        }
+
+        /// Thread-safe copy of the preferred header title (pinned label or live title)
+        /// for CP snapshot capture on the pipe-server thread.
+        pub fn copyHeaderTitle(self: *Self, allocator: std.mem.Allocator) !?[]u8 {
+            self.title_mutex.lock();
+            defer self.title_mutex.unlock();
+            const t = self.pinned_label orelse self.title orelse return null;
+            return try allocator.dupe(u8, t);
         }
 
         pub fn getContentScale(self: *const Self) !apprt.ContentScale {
@@ -1265,27 +1281,32 @@ pub fn Surface(comptime App: type) type {
 
             const alloc = self.app.core_app.alloc;
 
-            // Free old heap-allocated title if any.
-            if (self.title_is_heap) {
-                if (self.title) |old_title| alloc.free(@constCast(old_title));
-            }
+            {
+                self.title_mutex.lock();
+                defer self.title_mutex.unlock();
 
-            // Store the title for getTitle() queries (original, without tab ID prefix).
-            // Use fixed buffer when possible to avoid heap allocation on hot path.
-            if (title.len < self.title_static_buf.len) {
-                @memcpy(self.title_static_buf[0..title.len], title[0..title.len]);
-                self.title_static_buf[title.len] = 0;
-                self.title = self.title_static_buf[0..title.len :0];
-                self.title_is_heap = false;
-            } else {
-                // Title too long for static buffer; fall back to heap allocation.
-                self.title = alloc.dupeZ(u8, title) catch {
-                    log.warn("setTabTitle: failed to allocate title copy (len={})", .{title.len});
-                    self.title = null;
+                // Free old heap-allocated title if any.
+                if (self.title_is_heap) {
+                    if (self.title) |old_title| alloc.free(@constCast(old_title));
+                }
+
+                // Store the title for getTitle() queries (original, without tab ID prefix).
+                // Use fixed buffer when possible to avoid heap allocation on hot path.
+                if (title.len < self.title_static_buf.len) {
+                    @memcpy(self.title_static_buf[0..title.len], title[0..title.len]);
+                    self.title_static_buf[title.len] = 0;
+                    self.title = self.title_static_buf[0..title.len :0];
                     self.title_is_heap = false;
-                    return;
-                };
-                self.title_is_heap = true;
+                } else {
+                    // Title too long for static buffer; fall back to heap allocation.
+                    self.title = alloc.dupeZ(u8, title) catch {
+                        log.warn("setTabTitle: failed to allocate title copy (len={})", .{title.len});
+                        self.title = null;
+                        self.title_is_heap = false;
+                        return;
+                    };
+                    self.title_is_heap = true;
+                }
             }
 
             // While a pinned label (`SET_TAB_LABEL`) is active, keep `self.title`
@@ -1300,25 +1321,33 @@ pub fn Surface(comptime App: type) type {
         /// Must be called on the UI STA thread.
         pub fn setPinnedLabel(self: *Self, label_opt: ?[]const u8) void {
             const alloc = self.app.core_app.alloc;
-            if (self.pinned_label) |old| {
-                alloc.free(@constCast(old));
-                self.pinned_label = null;
+            var new_trimmed: ?[]const u8 = null;
+            {
+                self.title_mutex.lock();
+                defer self.title_mutex.unlock();
+                if (self.pinned_label) |old| {
+                    alloc.free(@constCast(old));
+                    self.pinned_label = null;
+                }
+                if (label_opt) |label| {
+                    const trimmed = std.mem.trim(u8, label, " \t\r\n");
+                    if (trimmed.len > 0) {
+                        self.pinned_label = alloc.dupeZ(u8, trimmed) catch {
+                            log.warn("setPinnedLabel: failed to allocate label copy (len={})", .{trimmed.len});
+                            return;
+                        };
+                        new_trimmed = trimmed;
+                    }
+                }
             }
             // Force refresh even if previous display string happened to match.
             self.last_display_title_len = 0;
 
-            if (label_opt) |label| {
-                const trimmed = std.mem.trim(u8, label, " \t\r\n");
-                if (trimmed.len > 0) {
-                    self.pinned_label = alloc.dupeZ(u8, trimmed) catch {
-                        log.warn("setPinnedLabel: failed to allocate label copy (len={})", .{trimmed.len});
-                        return;
-                    };
-                    if (self.started_ms == 0) self.started_ms = std.time.milliTimestamp();
-                    self.applyRoleAccentForPinnedLabel(trimmed);
-                    self.refreshPinnedLabelDisplay();
-                    return;
-                }
+            if (new_trimmed) |trimmed| {
+                if (self.started_ms == 0) self.started_ms = std.time.milliTimestamp();
+                self.applyRoleAccentForPinnedLabel(trimmed);
+                self.refreshPinnedLabelDisplay();
+                return;
             }
 
             // Cleared: clear automatic role accent and immediately restore normal OSC title display.
@@ -1357,6 +1386,7 @@ pub fn Surface(comptime App: type) type {
         }
 
         fn applyRoleAccentForPinnedLabel(self: *Self, label: []const u8) void {
+            if (self.explicit_tab_accent) return;
             const argb = tab_context_menu.accentColorForLabel(label);
             if (self.app.findTabIndexBySurface(self)) |idx| {
                 self.app.applyTabAccent(idx, argb);
