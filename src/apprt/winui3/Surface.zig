@@ -53,6 +53,9 @@ pub fn Surface(comptime App: type) type {
         /// Current surface size.
         size: apprt.SurfaceSize = .{ .width = 800, .height = 600 },
 
+        /// Coalesced size waiting for drag-resize debounce / WM_EXITSIZEMOVE.
+        pending_size_callback: ?apprt.SurfaceSize = null,
+
         /// Current content scale.
         content_scale: apprt.ContentScale = .{ .x = 1.0, .y = 1.0 },
 
@@ -2821,6 +2824,20 @@ pub fn Surface(comptime App: type) type {
             }
         }
 
+        /// Flush any sizeCallback deferred while the user was drag-resizing.
+        pub fn flushPendingSizeCallback(self: *Self) void {
+            const next = self.pending_size_callback orelse return;
+            self.pending_size_callback = null;
+            if (next.width == 0 or next.height == 0) return;
+            self.size = next;
+            if (self.core_initialized) {
+                log.info("flushPendingSizeCallback: calling sizeCallback {}x{}", .{ next.width, next.height });
+                self.core_surface.sizeCallback(self.size) catch |err| {
+                    log.warn("flushPendingSizeCallback sizeCallback error: {}", .{err});
+                };
+            }
+        }
+
         /// SizeChanged event callback. Triggered when the SwapChainPanel's layout size changes.
         /// This is the XAML-driven resize path (matching Windows Terminal's architecture):
         ///   WM_SIZE → RootGrid Width/Height → XAML layout → SwapChainPanel SizeChanged → sizeCallback
@@ -2833,7 +2850,8 @@ pub fn Surface(comptime App: type) type {
             const dip_width = fe.ActualWidth() catch return;
             const dip_height = fe.ActualHeight() catch return;
 
-            if (dip_width <= 0 or dip_height <= 0) return;
+            if (!std.math.isFinite(dip_width) or !std.math.isFinite(dip_height) or
+                dip_width <= 0 or dip_height <= 0) return;
 
             // Use DIP dimensions for swap chain size.
             // STRETCH scaling maps swap chain pixels to panel DIPs 1:1.
@@ -2845,15 +2863,24 @@ pub fn Surface(comptime App: type) type {
             log.info("onSizeChanged: dip={d:.1}x{d:.1} -> {}x{}", .{ dip_width, dip_height, dip_w, dip_h });
 
             if (dip_w > 0 and dip_h > 0) {
-                self.size = .{ .width = dip_w, .height = dip_h };
-                if (self.core_initialized) {
-                    log.info("onSizeChanged: calling sizeCallback {}x{}", .{ dip_w, dip_h });
-                    self.core_surface.sizeCallback(self.size) catch |err| {
-                        log.err("onSizeChanged: sizeCallback FAILED: {}", .{err});
-                        log.warn("onSizeChanged sizeCallback error: {}", .{err});
-                    };
+                const next_size: apprt.SurfaceSize = .{ .width = dip_w, .height = dip_h };
+                if (self.app.resizing and self.core_initialized) {
+                    // Coalesce rapid drag-resize events via 60ms timer / WM_EXITSIZEMOVE
+                    // to avoid flooding ConPTY ResizePseudoConsole & reflow on every pixel.
+                    self.pending_size_callback = next_size;
+                    self.app.scheduleResizeCoalesce();
                 } else {
-                    log.debug("onSizeChanged: core NOT initialized, skip sizeCallback", .{});
+                    self.pending_size_callback = null;
+                    self.size = next_size;
+                    if (self.core_initialized) {
+                        log.info("onSizeChanged: calling sizeCallback {}x{}", .{ dip_w, dip_h });
+                        self.core_surface.sizeCallback(self.size) catch |err| {
+                            log.err("onSizeChanged: sizeCallback FAILED: {}", .{err});
+                            log.warn("onSizeChanged sizeCallback error: {}", .{err});
+                        };
+                    } else {
+                        log.debug("onSizeChanged: core NOT initialized, skip sizeCallback", .{});
+                    }
                 }
             }
 

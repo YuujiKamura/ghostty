@@ -1075,6 +1075,10 @@ fn watchdogLoop(self: *App) void {
 }
 
 fn dumpVisualTreeRoot(self: *App) void {
+    if (!self.running or self.close_event_seen) return;
+    const nci = self.nci_window orelse return;
+    const xaml_source = nci.island.xaml_source orelse return;
+
     const vth_class = winrt.hstring(XamlClass.VisualTreeHelper) catch return;
     defer winrt.deleteHString(vth_class);
     var vth_guard = winrt.ComRef(com.IVisualTreeHelperStatics).init(winrt.getActivationFactory(com.IVisualTreeHelperStatics, vth_class) catch |err| {
@@ -1085,7 +1089,6 @@ fn dumpVisualTreeRoot(self: *App) void {
     const vth = vth_guard.get();
 
     // The root of the visual tree in XAML Islands is the content of the DesktopWindowXamlSource.
-    const xaml_source = self.nci_window.?.island.xaml_source orelse return;
     const root_raw = xaml_source.getContent() catch return;
     const root_insp: *winrt.IInspectable = @ptrCast(@alignCast(root_raw));
     defer _ = root_insp.release();
@@ -1820,6 +1823,10 @@ pub fn onWindowClose(self: *App) void {
     // Hide the window immediately so it doesn't linger as a transparent
     // rectangle while cleanup (fullCleanup / nci.close / DestroyWindow) runs.
     if (self.hwnd) |hwnd| {
+        _ = os.KillTimer(hwnd, RESIZE_TIMER_ID);
+        if (comptime builtin.mode == .Debug) {
+            _ = os.KillTimer(hwnd, DUMP_VT_TIMER_ID);
+        }
         _ = os.ShowWindow(hwnd, os.SW_HIDE);
     }
 
@@ -3665,6 +3672,8 @@ pub fn handleWndProcMessage(self: *App, hwnd: os.HWND, msg: os.UINT, wparam: os.
         },
         os.WM_EXITSIZEMOVE => {
             self.resizing = false;
+            _ = os.KillTimer(hwnd, RESIZE_TIMER_ID);
+            self.flushPendingSurfaceSizes();
             if (self.pending_size) |ps| {
                 self.pending_size = null;
                 self.applySizeChange(ps.width, ps.height);
@@ -3921,8 +3930,11 @@ fn handleTimer(self: *App, hwnd: os.HWND, wparam: os.WPARAM) os.LRESULT {
     const timer_id = wparam;
     switch (timer_id) {
         RESIZE_TIMER_ID => {
-            // Live resize preview timer.
+            // Coalesced live resize preview timer during WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE.
+            _ = os.KillTimer(hwnd, RESIZE_TIMER_ID);
+            self.flushPendingSurfaceSizes();
             if (self.pending_size) |ps| {
+                self.pending_size = null;
                 self.applySizeChange(ps.width, ps.height);
             }
             return 0;
@@ -3976,8 +3988,10 @@ fn handleTimer(self: *App, hwnd: os.HWND, wparam: os.WPARAM) os.LRESULT {
         },
         DUMP_VT_TIMER_ID => if (comptime builtin.mode == .Debug) {
             // One-shot visual tree dump after layout.
-            _ = os.KillTimer(self.hwnd.?, DUMP_VT_TIMER_ID);
-            self.dumpVisualTreeRoot();
+            _ = os.KillTimer(hwnd, DUMP_VT_TIMER_ID);
+            if (self.running and !self.close_event_seen) {
+                self.dumpVisualTreeRoot();
+            }
             return 0;
         } else return 0,
         else => return 0,
@@ -4007,7 +4021,7 @@ fn handleSize(self: *App, hwnd: os.HWND, _: os.WPARAM, lparam: os.LPARAM) os.LRE
         if (fe) |framework| {
             defer framework.release();
             const dpi = os.GetDpiForWindow(hwnd);
-            const scale: f64 = @as(f64, @floatFromInt(dpi)) / 96.0;
+            const scale: f64 = if (dpi > 0) @as(f64, @floatFromInt(dpi)) / 96.0 else 1.0;
             const top_offset: u32 = if (self.nci_window) |nci|
                 @intCast(@max(0, NonClientIslandWindow.getTopBorderHeight(nci.island.hwnd)))
             else
@@ -4036,6 +4050,22 @@ fn handleSize(self: *App, hwnd: os.HWND, _: os.WPARAM, lparam: os.LPARAM) os.LRE
     // (missing TabView strip, or self.tab_view not yet initialized).
 
     return 0;
+}
+
+pub fn scheduleResizeCoalesce(self: *App) void {
+    if (self.hwnd) |hwnd| {
+        _ = os.SetTimer(hwnd, RESIZE_TIMER_ID, 60, null);
+    }
+}
+
+fn flushPendingSurfaceSizes(self: *App) void {
+    const tab_count = self.countSurfaces();
+    var i: usize = 0;
+    while (i < tab_count) : (i += 1) {
+        if (self.getSurface(i)) |surface| {
+            surface.flushPendingSizeCallback();
+        }
+    }
 }
 
 fn applySizeChange(self: *App, width: u32, height: u32) void {
