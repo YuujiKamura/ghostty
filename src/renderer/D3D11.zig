@@ -334,6 +334,17 @@ pub fn present(self: *D3D11, target: Target) !void {
     // before Present(). FLIP_DISCARD requires no outstanding refs on the
     // back buffer at present time.
     if (target.texture) |src_tex| {
+        if (target.width != self.surface_width or target.height != self.surface_height) {
+            if (target.width > 0 and target.height > 0) {
+                self.resizeSwapChain(@intCast(target.width), @intCast(target.height));
+            }
+            if (target.width != self.surface_width or target.height != self.surface_height) {
+                log.warn("D3D11 present skipped: target={}x{} != swapchain={}x{}", .{
+                    target.width, target.height, self.surface_width, self.surface_height,
+                });
+                return;
+            }
+        }
         const back_buffer = sc.getBuffer(com.ID3D11Texture2D, 0) catch return;
         ctx.copyResource(@ptrCast(back_buffer), @ptrCast(src_tex));
         back_buffer.release();

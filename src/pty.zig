@@ -428,7 +428,7 @@ const WindowsPty = struct {
         try windows.SetHandleInformation(pty.out_pipe_pty, windows.HANDLE_FLAG_INHERIT, 0);
 
         const result = windows.exp.kernel32.CreatePseudoConsole(
-            .{ .X = @intCast(size.ws_col), .Y = @intCast(size.ws_row) },
+            .{ .X = clampConPtyCoord(size.ws_col), .Y = clampConPtyCoord(size.ws_row) },
             pty.in_pipe_pty,
             pty.out_pipe_pty,
             0,
@@ -458,11 +458,15 @@ const WindowsPty = struct {
 
     pub const SetSizeError = error{ResizeFailed};
 
+    fn clampConPtyCoord(v: u16) i16 {
+        return @intCast(@min(v, @as(u16, std.math.maxInt(i16))));
+    }
+
     /// Set the size of the pty.
     pub fn setSize(self: *Pty, size: winsize) SetSizeError!void {
         const result = windows.exp.kernel32.ResizePseudoConsole(
             self.pseudo_console,
-            .{ .X = @intCast(size.ws_col), .Y = @intCast(size.ws_row) },
+            .{ .X = clampConPtyCoord(size.ws_col), .Y = clampConPtyCoord(size.ws_row) },
         );
 
         if (result != windows.S_OK) return error.ResizeFailed;

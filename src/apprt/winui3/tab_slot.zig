@@ -1932,6 +1932,8 @@ pub const SlotChrome = struct {
     image_utf8: ?[]u8 = null,
     pdf_label: ?*com.IContentControl = null,
     image_label: ?*com.IContentControl = null,
+    image_btn_uis: [3]?*com.IUIElement = .{ null, null, null },
+    image_btn_tokens: [3]gen.EventRegistrationToken = .{ 0, 0, 0 },
     splitter: ?*winrt.IInspectable = null,
     splitter_panel: ?*com.IPanel = null,
     close: ?*winrt.IInspectable = null,
@@ -2059,6 +2061,14 @@ pub const SlotChrome = struct {
     }
 
     fn clearPdf(self: *SlotChrome) void {
+        for (&self.image_btn_uis, &self.image_btn_tokens) |*ui_slot, *tok_slot| {
+            if (ui_slot.*) |ui| {
+                if (tok_slot.* != 0) ui.RemovePointerReleased(tok_slot.*) catch {};
+                ui.release();
+                ui_slot.* = null;
+            }
+            tok_slot.* = 0;
+        }
         if (self.pdf_label) |label| label.release();
         self.pdf_label = null;
         if (self.image_label) |label| label.release();
@@ -2915,15 +2925,17 @@ fn onCloseExited(chrome: *SlotChrome, _: ?*anyopaque, _: ?*anyopaque) void {
     setPanelBackground(chrome.close_panel, CHROME_IDLE);
 }
 
-fn addPointerHandler(
+const PointerEventKind = enum { pressed, moved, released, capture_lost, entered, exited };
+
+fn addPointerHandlerWithToken(
     ue: *com.IUIElement,
-    comptime which: enum { pressed, moved, released, capture_lost, entered, exited },
+    comptime which: PointerEventKind,
     chrome: *SlotChrome,
     cb: *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void,
-) !void {
+) !gen.EventRegistrationToken {
     const d = try ChromePointerDelegate.createWithIid(std.heap.page_allocator, chrome, cb, &com.IID_PointerEventHandler);
     defer d.release();
-    _ = switch (which) {
+    return switch (which) {
         .pressed => try ue.AddPointerPressed(d.comPtr()),
         .moved => try ue.AddPointerMoved(d.comPtr()),
         .released => try ue.AddPointerReleased(d.comPtr()),
@@ -2931,6 +2943,15 @@ fn addPointerHandler(
         .entered => try ue.AddPointerEntered(d.comPtr()),
         .exited => try ue.AddPointerExited(d.comPtr()),
     };
+}
+
+fn addPointerHandler(
+    ue: *com.IUIElement,
+    comptime which: PointerEventKind,
+    chrome: *SlotChrome,
+    cb: *const fn (*SlotChrome, ?*anyopaque, ?*anyopaque) void,
+) !void {
+    _ = try addPointerHandlerWithToken(ue, which, chrome, cb);
 }
 
 pub const SurfaceSlots = struct {
@@ -3787,6 +3808,7 @@ fn buildImageVisual(
     }
 
     chrome.clearPdf();
+    errdefer chrome.clearPdf();
     chrome.image_utf8 = try std.heap.page_allocator.dupe(u8, img.paths_utf8[0]);
     {
         const name = try winrt.hstring("SlotCopyImage");
@@ -3795,7 +3817,7 @@ fn buildImageVisual(
         const item: *winrt.IInspectable = @ptrCast(@alignCast(raw));
         defer _ = item.release();
         const ui = try item.queryInterface(com.IUIElement);
-        defer ui.release();
+        errdefer ui.release();
         const label_name = try winrt.hstring("SlotCopyImageLabel");
         defer winrt.deleteHString(label_name);
         const label_raw = try frame_fe.FindName(label_name);
@@ -3803,7 +3825,9 @@ fn buildImageVisual(
         defer _ = label_insp.release();
         const label = try label_insp.queryInterface(com.IContentControl);
         errdefer label.release();
-        try addPointerHandler(ui, .released, chrome, &onCopyImage);
+        const tok = try addPointerHandlerWithToken(ui, .released, chrome, &onCopyImage);
+        chrome.image_btn_uis[0] = ui;
+        chrome.image_btn_tokens[0] = tok;
         chrome.image_label = label;
     }
     {
@@ -3813,8 +3837,10 @@ fn buildImageVisual(
         const item: *winrt.IInspectable = @ptrCast(@alignCast(raw));
         defer _ = item.release();
         const ui = try item.queryInterface(com.IUIElement);
-        defer ui.release();
-        try addPointerHandler(ui, .released, chrome, &onOpenFolder);
+        errdefer ui.release();
+        const tok = try addPointerHandlerWithToken(ui, .released, chrome, &onOpenFolder);
+        chrome.image_btn_uis[1] = ui;
+        chrome.image_btn_tokens[1] = tok;
     }
     if (img.pdf_utf8) |pdf| {
         const name = try winrt.hstring("SlotCopyPdf");
@@ -3823,7 +3849,7 @@ fn buildImageVisual(
         const item: *winrt.IInspectable = @ptrCast(@alignCast(raw));
         defer _ = item.release();
         const ui = try item.queryInterface(com.IUIElement);
-        defer ui.release();
+        errdefer ui.release();
         const label_name = try winrt.hstring("SlotCopyPdfLabel");
         defer winrt.deleteHString(label_name);
         const label_raw = try frame_fe.FindName(label_name);
@@ -3831,8 +3857,12 @@ fn buildImageVisual(
         defer _ = label_insp.release();
         const label = try label_insp.queryInterface(com.IContentControl);
         errdefer label.release();
-        try addPointerHandler(ui, .released, chrome, &onCopyPdf);
-        chrome.pdf_utf8 = try std.heap.page_allocator.dupe(u8, pdf);
+        const pdf_dup = try std.heap.page_allocator.dupe(u8, pdf);
+        errdefer std.heap.page_allocator.free(pdf_dup);
+        const tok = try addPointerHandlerWithToken(ui, .released, chrome, &onCopyPdf);
+        chrome.image_btn_uis[2] = ui;
+        chrome.image_btn_tokens[2] = tok;
+        chrome.pdf_utf8 = pdf_dup;
         chrome.pdf_label = label;
     }
     return .{ .root = frame_insp, .stack_fe = stack_fe_opt };

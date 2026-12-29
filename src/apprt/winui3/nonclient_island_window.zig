@@ -382,8 +382,12 @@ pub fn getDragAreaLeft(self: *NonClientIslandWindow) c_int {
     const origin = transform.TransformPoint(.{ .X = 0, .Y = 0 }) catch return 0;
 
     const dpi = os.GetDpiForWindow(self.island.hwnd);
+    if (dpi == 0) return 0;
     const scale: f32 = @as(f32, @floatFromInt(dpi)) / 96.0;
-    return @intFromFloat(origin.X * scale);
+    const scaled = origin.X * scale;
+    if (!std.math.isFinite(scaled) or scaled <= 0.0) return 0;
+    const max_i: f32 = @floatFromInt(std.math.maxInt(c_int));
+    return @intFromFloat(@min(scaled, max_i));
 }
 
 // ---------------------------------------------------------------------------

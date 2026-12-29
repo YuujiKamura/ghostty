@@ -50,8 +50,12 @@ pub fn Surface(comptime App: type) type {
         /// The core surface state.
         core_surface: CoreSurface,
 
-        /// Current surface size.
+        /// Current surface size (UI thread copy).
         size: apprt.SurfaceSize = .{ .width = 800, .height = 600 },
+
+        /// Lock-free packed (width << 32 | height) mirror read by the renderer
+        /// thread in `getSize()` without racing on UI-thread updates.
+        size_atomic: std.atomic.Value(u64) = std.atomic.Value(u64).init(packSurfaceSize(.{ .width = 800, .height = 600 })),
 
         /// Coalesced size waiting for drag-resize debounce / WM_EXITSIZEMOVE.
         pending_size_callback: ?apprt.SurfaceSize = null,
@@ -281,6 +285,22 @@ pub fn Surface(comptime App: type) type {
         /// core_surface / ConPTY so CreatePseudoConsole opens at the actual
         /// viewport dimensions instead of 800x600 (99x37), avoiding the
         /// Windows ConPTY 0ms post-spawn ResizePseudoConsole race.
+        fn packSurfaceSize(sz: apprt.SurfaceSize) u64 {
+            return (@as(u64, sz.width) << 32) | @as(u64, sz.height);
+        }
+
+        fn unpackSurfaceSize(packed_sz: u64) apprt.SurfaceSize {
+            return .{
+                .width = @intCast(packed_sz >> 32),
+                .height = @truncate(packed_sz),
+            };
+        }
+
+        fn storeSize(self: *Self, next: apprt.SurfaceSize) void {
+            self.size = next;
+            self.size_atomic.store(packSurfaceSize(next), .release);
+        }
+
         fn computeInitialSurfaceSize(
             client_w_px: i32,
             client_h_px: i32,
@@ -294,8 +314,8 @@ pub fn Surface(comptime App: type) type {
             const w_dip: u32 = @intFromFloat(@max(1.0, @floor(@as(f64, @floatFromInt(client_w_px)) / scale)));
             const h_dip: u32 = @intFromFloat(@max(1.0, @floor(@as(f64, @floatFromInt(client_h_px)) / scale)));
             const tab_chrome: u32 = if (has_tab_bar) TAB_BAR_CHROME_HEIGHT_DIP else 0;
-            const width = if (w_dip > SCROLLBAR_WIDTH_DIP + 80) w_dip - SCROLLBAR_WIDTH_DIP else w_dip;
-            const height = if (h_dip > tab_chrome + 80) h_dip - tab_chrome else h_dip;
+            const width = @max(@as(u32, 1), w_dip -| SCROLLBAR_WIDTH_DIP);
+            const height = @max(@as(u32, 1), h_dip -| tab_chrome);
             return .{ .width = width, .height = height };
         }
 
@@ -342,6 +362,7 @@ pub fn Surface(comptime App: type) type {
                 .core_surface = undefined,
                 .search_overlay = try SearchOverlay.init(self),
                 .size = initial_size,
+                .size_atomic = std.atomic.Value(u64).init(packSurfaceSize(initial_size)),
                 .content_scale = .{ .x = 1.0, .y = 1.0 },
                 .started_ms = std.time.milliTimestamp(),
             };
@@ -1038,7 +1059,7 @@ pub fn Surface(comptime App: type) type {
         }
 
         pub fn getSize(self: *const Self) !apprt.SurfaceSize {
-            return self.size;
+            return unpackSurfaceSize(self.size_atomic.load(.acquire));
         }
 
         pub fn pwd(self: *Self, alloc: std.mem.Allocator) !?[]const u8 {
@@ -1492,7 +1513,7 @@ pub fn Surface(comptime App: type) type {
         pub fn updateSize(self: *Self, width: u32, height: u32) void {
             const next = maybeNewSize(self.size, width, height) orelse return;
             log.info("Surface.updateSize: {}x{} -> {}x{}", .{ self.size.width, self.size.height, next.width, next.height });
-            self.size = next;
+            self.storeSize(next);
             if (self.core_initialized) {
                 self.core_surface.sizeCallback(self.size) catch |err| {
                     log.warn("size callback error: {}", .{err});
@@ -2829,7 +2850,7 @@ pub fn Surface(comptime App: type) type {
             const next = self.pending_size_callback orelse return;
             self.pending_size_callback = null;
             if (next.width == 0 or next.height == 0) return;
-            self.size = next;
+            self.storeSize(next);
             if (self.core_initialized) {
                 log.info("flushPendingSizeCallback: calling sizeCallback {}x{}", .{ next.width, next.height });
                 self.core_surface.sizeCallback(self.size) catch |err| {
@@ -2871,7 +2892,7 @@ pub fn Surface(comptime App: type) type {
                     self.app.scheduleResizeCoalesce();
                 } else {
                     self.pending_size_callback = null;
-                    self.size = next_size;
+                    self.storeSize(next_size);
                     if (self.core_initialized) {
                         log.info("onSizeChanged: calling sizeCallback {}x{}", .{ dip_w, dip_h });
                         self.core_surface.sizeCallback(self.size) catch |err| {
@@ -3055,6 +3076,20 @@ pub fn Surface(comptime App: type) type {
             const s4 = computeInitialSurfaceSize(0, 0, 96, true);
             try std.testing.expectEqual(@as(u32, 800), s4.width);
             try std.testing.expectEqual(@as(u32, 600), s4.height);
+
+            // Small non-zero dimensions smoothly clamp without a discontinuous jump.
+            const s5 = computeInitialSurfaceSize(90, 100, 96, true);
+            try std.testing.expectEqual(@as(u32, 73), s5.width);
+            try std.testing.expectEqual(@as(u32, 59), s5.height);
+            const s6 = computeInitialSurfaceSize(10, 10, 96, true);
+            try std.testing.expectEqual(@as(u32, 1), s6.width);
+            try std.testing.expectEqual(@as(u32, 1), s6.height);
+
+            // Atomic pack/unpack round-trips full u32 dimensions cleanly.
+            const packed_sz = packSurfaceSize(.{ .width = 3840, .height = 2160 });
+            const unpacked = unpackSurfaceSize(packed_sz);
+            try std.testing.expectEqual(@as(u32, 3840), unpacked.width);
+            try std.testing.expectEqual(@as(u32, 2160), unpacked.height);
         }
 
         test "maybeNewSize: non-zero dimensions accepted (different from prev)" {
