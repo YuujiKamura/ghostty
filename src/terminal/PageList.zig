@@ -11876,6 +11876,65 @@ test "PageList resize reflow explicit-id hyperlink 32B chunk boundary" {
     try s.resize(.{ .cols = s.cols + 1, .reflow = true });
 }
 
+test "PageList resize reflow fuzz: mixed explicit/implicit OSC 8 hyperlinks across 80 widths" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, 40, 20, 0);
+    defer s.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x5EED_CAFE_1234);
+    const rand = prng.random();
+
+    // Populate ~140 wrapped rows with mixed explicit-ID and implicit-ID hyperlinks
+    // of varying lengths (1..80 bytes) so every 32B chunk boundary is exercised.
+    var uri_buf: [96]u8 = undefined;
+    var id_buf: [64]u8 = undefined;
+    for (0..140) |i| {
+        if (i > 0) _ = try s.grow();
+        const page = &s.pages.last.?.data;
+        const row_idx = page.size.rows - 1;
+        const uri = std.fmt.bufPrint(&uri_buf, "https://e.co/{d}/", .{i}) catch unreachable;
+        const uri_len = @max(uri.len, 8 + (rand.int(usize) % 72));
+        @memset(uri_buf[uri.len..uri_len], 'a' + @as(u8, @intCast(i % 26)));
+
+        const link_entry: @import("hyperlink.zig").Hyperlink = .{
+            .id = if (i % 3 == 0)
+                .{ .implicit = @intCast(i) }
+            else blk: {
+                const prefix = std.fmt.bufPrint(&id_buf, "id{d}_", .{i}) catch unreachable;
+                const id_len = @max(prefix.len, 4 + (rand.int(usize) % 44));
+                @memset(id_buf[prefix.len..id_len], '0' + @as(u8, @intCast(i % 10)));
+                break :blk .{ .explicit = id_buf[0..id_len] };
+            },
+            .uri = uri_buf[0..uri_len],
+        };
+        const hid = while (true) {
+            const p = &s.pages.last.?.data;
+            if (p.insertHyperlink(link_entry)) |id| break id else |err| switch (err) {
+                error.StringsOutOfMemory => _ = try s.increaseCapacity(s.pages.last.?, .string_bytes),
+                error.SetOutOfMemory => _ = try s.increaseCapacity(s.pages.last.?, .hyperlink_bytes),
+                error.SetNeedsRehash => _ = try s.increaseCapacity(s.pages.last.?, null),
+            }
+        };
+        const cur_page = &s.pages.last.?.data;
+        const rac = cur_page.getRowAndCell(0, row_idx);
+        rac.row.wrap = (i % 4 != 3);
+        rac.row.wrap_continuation = (i > 0 and (i - 1) % 4 != 3);
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = 'A' + @as(u21, @intCast(i % 26)) },
+        };
+        try cur_page.setHyperlink(rac.row, rac.cell, hid);
+    }
+
+    // Stress-reflow across 80 pseudo-random column widths (5..160).
+    for (0..80) |_| {
+        const next_cols: size.CellCountInt = @intCast(5 + (rand.int(usize) % 156));
+        try s.resize(.{ .cols = next_cols, .reflow = true });
+    }
+}
+
 test "PageList resize reflow exceeds grapheme memory forcing capacity increase" {
     const testing = std.testing;
     const alloc = testing.allocator;

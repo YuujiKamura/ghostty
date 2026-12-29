@@ -52,6 +52,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const os = @import("os.zig");
+const flight_recorder = @import("flight_recorder.zig");
 
 const log = std.log.scoped(.watchdog);
 
@@ -329,6 +330,8 @@ fn writeSnapshot(hwnd: os.HWND, stall_ms: u64, is_hung: bool) !void {
     try f.writeAll(line);
 
     log.info("watchdog snapshot written: {s}", .{full_path});
+    flight_recorder.record(.ui_stall, stall_ms, @intFromBool(is_hung));
+    flight_recorder.dumpToCrashDir("watchdog_stall");
 }
 
 // ---------------------------------------------------------------------------

@@ -48,6 +48,38 @@ pub const Plan = struct {
 pub const ENV_FILE = "KS_RESTORE_FILE";
 pub const ENV_WAIT_PID = "KS_RESTORE_WAIT_PID";
 
+/// Atomically write a crash-recovery session journal (WAL) to `journal_path`
+/// via `<path>.tmp` + rename so a mid-write crash never leaves a half-written JSON.
+pub fn writeJournalAtomic(alloc: Allocator, journal_path: []const u8, plan: Plan) !void {
+    const json = try writePlan(alloc, plan);
+    defer alloc.free(json);
+    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp", .{journal_path});
+    defer alloc.free(tmp_path);
+    {
+        const f = try std.fs.createFileAbsolute(tmp_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(json);
+    }
+    try std.fs.renameAbsolute(tmp_path, journal_path);
+}
+
+/// Read an existing crash-recovery journal if present; returns null when absent.
+pub fn readJournal(alloc: Allocator, journal_path: []const u8) !?std.json.Parsed(Plan) {
+    const f = std.fs.openFileAbsolute(journal_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer f.close();
+    const bytes = try f.readToEndAlloc(alloc, 1024 * 1024);
+    defer alloc.free(bytes);
+    return try parsePlan(alloc, bytes);
+}
+
+/// Remove the crash-recovery journal on clean shutdown.
+pub fn clearJournal(journal_path: []const u8) void {
+    std.fs.deleteFileAbsolute(journal_path) catch {};
+}
+
 pub fn writePlan(alloc: Allocator, plan: Plan) ![]u8 {
     var out: std.io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -760,4 +792,37 @@ test "inspectTab on this test process: plain shell, no crash" {
     const argv = try commandLine(a, me);
     try testing.expect(argv.len >= 1);
     try testing.expect(processStartMs(me).? <= std.time.milliTimestamp());
+}
+
+test "session_restore journal WAL: atomic write, read, and clean removal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    const journal_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "session-journal.json" });
+    defer testing.allocator.free(journal_path);
+
+    // Absent initially.
+    try testing.expect((try readJournal(testing.allocator, journal_path)) == null);
+
+    // Atomic write + round-trip read.
+    const plan = Plan{
+        .active = 1,
+        .split_mode = "left_right",
+        .tabs = &.{
+            .{ .kind = .shell, .cwd = "C:\\work\\a" },
+            .{ .kind = .claude, .cwd = "C:\\work\\b", .session_id = "sess-42" },
+        },
+    };
+    try writeJournalAtomic(testing.allocator, journal_path, plan);
+    var parsed = (try readJournal(testing.allocator, journal_path)).?;
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.value.active);
+    try testing.expectEqualStrings("left_right", parsed.value.split_mode);
+    try testing.expectEqual(@as(usize, 2), parsed.value.tabs.len);
+    try testing.expectEqualStrings("sess-42", parsed.value.tabs[1].session_id.?);
+
+    // Clean removal on shutdown.
+    clearJournal(journal_path);
+    try testing.expect((try readJournal(testing.allocator, journal_path)) == null);
 }

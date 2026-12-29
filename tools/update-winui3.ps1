@@ -1,15 +1,17 @@
 <#
 .SYNOPSIS
     Download the latest prebuilt Ghostty WinUI3 binary from GitHub Releases (winui3-latest)
-    without running a local Zig build.
+    without running a local Zig build, with 1-generation Blue/Green rollback (`-Rollback`).
 .EXAMPLE
     pwsh -File tools/update-winui3.ps1
+    pwsh -File tools/update-winui3.ps1 -Rollback
 #>
 param(
     [string]$Repo = "YuujiKamura/ghostty",
     [string]$Tag = "winui3-latest",
     [string]$Asset = "ghostty-winui3-x64.zip",
-    [string]$TargetDir = ""
+    [string]$TargetDir = "",
+    [switch]$Rollback
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +19,36 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     $TargetDir = Join-Path $repoRoot "zig-out-winui3"
+}
+$prevDir = "${TargetDir}-prev"
+
+function Test-ExeLocked([string]$Dir) {
+    $exe = Join-Path $Dir "bin\ghostty.exe"
+    if (-not (Test-Path $exe)) { return $false }
+    try {
+        $fs = [System.IO.File]::Open($exe, 'Open', 'ReadWrite', 'None')
+        $fs.Close()
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+if ($Rollback) {
+    if (-not (Test-Path (Join-Path $prevDir "bin\ghostty.exe"))) {
+        throw "[update-winui3] Rollback backup not found at $prevDir"
+    }
+    $dest = if (Test-ExeLocked $TargetDir) {
+        $staging = "${TargetDir}-staging"
+        Write-Warning "[update-winui3] $TargetDir is locked. Restoring previous generation into $staging."
+        $staging
+    } else {
+        $TargetDir
+    }
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    Copy-Item -Path (Join-Path $prevDir "*") -Destination $dest -Recurse -Force
+    Write-Host "[update-winui3] Rolled back from $prevDir -> $(Join-Path $dest 'bin\ghostty.exe')"
+    exit 0
 }
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ghostty-winui3-update-" + [System.Guid]::NewGuid().ToString("N"))
@@ -33,20 +65,17 @@ try {
     $extractDir = Join-Path $tmpDir "extracted"
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
-    $destExe = Join-Path $TargetDir "bin\ghostty.exe"
-    $locked = $false
-    if (Test-Path $destExe) {
-        try {
-            $fs = [System.IO.File]::Open($destExe, 'Open', 'ReadWrite', 'None')
-            $fs.Close()
-        } catch {
-            $locked = $true
-        }
+    # Backup current known-good generation before overwriting (Blue/Green rollback).
+    if (Test-Path (Join-Path $TargetDir "bin\ghostty.exe")) {
+        New-Item -ItemType Directory -Path $prevDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $TargetDir "*") -Destination $prevDir -Recurse -Force
+        Write-Host "[update-winui3] Backed up previous generation to $prevDir"
     }
 
+    $locked = Test-ExeLocked $TargetDir
     $finalDir = if ($locked) {
         $staging = "${TargetDir}-staging"
-        Write-Warning "[update-winui3] $destExe is currently running (locked). Installing into $staging instead."
+        Write-Warning "[update-winui3] $TargetDir is currently running (locked). Installing into $staging instead."
         $staging
     } else {
         $TargetDir

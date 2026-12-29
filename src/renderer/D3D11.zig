@@ -78,6 +78,9 @@ composition_surface_handle: ?com.HANDLE = null,
 /// Performance stats.
 perf: PerfStats = .{},
 present_count: u64 = 0,
+/// Set when DXGI reports DEVICE_REMOVED / DEVICE_RESET / DEVICE_HUNG.
+device_lost: bool = false,
+recovery_attempts: u32 = 0,
 
 /// Frame timing profiler (Issue #116)
 last_frame_ns: i128 = 0,
@@ -362,6 +365,10 @@ pub fn present(self: *D3D11, target: Target) !void {
             present_flags,
             self.use_composition,
         });
+        if (isDeviceLostHr(phr)) {
+            self.device_lost = true;
+            self.attemptSwapChainRecovery();
+        }
     } else if (self.present_count <= 3 or (self.present_count % 120) == 0) {
         log.info("Present OK frame={} sync={} flags=0x{x} composition={}", .{
             self.present_count,
@@ -572,6 +579,101 @@ pub fn resizeSwapChain(self: *D3D11, width: u32, height: u32) void {
     self.surface_width = width;
     self.surface_height = height;
     log.info("Swap chain resized to {}x{}", .{ width, height });
+}
+
+pub const DXGI_ERROR_DEVICE_REMOVED: i32 = @bitCast(@as(u32, 0x887A0005));
+pub const DXGI_ERROR_DEVICE_HUNG: i32 = @bitCast(@as(u32, 0x887A0006));
+pub const DXGI_ERROR_DEVICE_RESET: i32 = @bitCast(@as(u32, 0x887A0007));
+
+/// UPSTREAM-SHARED-OK: Classify DXGI device-lost HRESULTs so Present/ResizeBuffers
+/// can trigger swap-chain recovery instead of silently black-screening.
+pub fn isDeviceLostHr(hr: i32) bool {
+    return hr == DXGI_ERROR_DEVICE_REMOVED or
+        hr == DXGI_ERROR_DEVICE_HUNG or
+        hr == DXGI_ERROR_DEVICE_RESET;
+}
+
+/// UPSTREAM-SHARED-OK: Bounded automatic swap-chain recreation on DXGI device-lost
+/// (GPU driver update, RDP reconnect, sleep/resume) so the window recovers instead
+/// of staying permanently black.
+fn attemptSwapChainRecovery(self: *D3D11) void {
+    const MAX_RECOVERY_ATTEMPTS: u32 = 3;
+    if (self.recovery_attempts >= MAX_RECOVERY_ATTEMPTS) return;
+    self.recovery_attempts += 1;
+
+    const surface = self.surface orelse return;
+    const device = self.device orelse return;
+    const factory = self.factory orelse return;
+    if (self.surface_width == 0 or self.surface_height == 0) return;
+
+    log.warn("D3D11 device lost — attempting swap-chain recovery ({}/{})", .{
+        self.recovery_attempts, MAX_RECOVERY_ATTEMPTS,
+    });
+
+    if (self.swap_chain) |sc| {
+        sc.release();
+        self.swap_chain = null;
+    }
+    if (self.swap_chain_base) |scb| {
+        scb.release();
+        self.swap_chain_base = null;
+    }
+
+    if (comptime @hasDecl(apprt.Surface, "bindSwapChain")) {
+        const sc_desc = com.DXGI_SWAP_CHAIN_DESC1{
+            .Width = self.surface_width,
+            .Height = self.surface_height,
+            .Format = .B8G8R8A8_UNORM,
+            .BufferCount = 2,
+            .SwapEffect = .FLIP_DISCARD,
+            .Scaling = .STRETCH,
+            .AlphaMode = .PREMULTIPLIED,
+            .Flags = 0,
+        };
+        const new_sc = factory.createSwapChainForComposition(@ptrCast(device), &sc_desc) catch {
+            log.err("D3D11 recovery: CreateSwapChainForComposition failed", .{});
+            return;
+        };
+        const new_base = new_sc.queryInterface(com.IDXGISwapChain) catch {
+            new_sc.release();
+            log.err("D3D11 recovery: QI(IDXGISwapChain) failed", .{});
+            return;
+        };
+        self.swap_chain = new_sc;
+        self.swap_chain_base = new_base;
+        self.device_lost = false;
+        surface.bindSwapChain(@ptrCast(new_base));
+        log.info("D3D11 recovery: composition swap chain recreated & rebound ({}x{})", .{
+            self.surface_width, self.surface_height,
+        });
+    } else if (self.hwnd) |hwnd| {
+        const sc_desc = com.DXGI_SWAP_CHAIN_DESC1{
+            .Width = self.surface_width,
+            .Height = self.surface_height,
+            .Format = .B8G8R8A8_UNORM,
+            .BufferCount = 2,
+            .SwapEffect = .FLIP_DISCARD,
+            .Scaling = .NONE,
+            .Flags = com.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+        };
+        const new_sc = factory.createSwapChainForHwnd(@ptrCast(device), hwnd, &sc_desc) catch {
+            log.err("D3D11 recovery: CreateSwapChainForHwnd failed", .{});
+            return;
+        };
+        self.swap_chain = new_sc;
+        self.device_lost = false;
+        log.info("D3D11 recovery: HWND swap chain recreated ({}x{})", .{
+            self.surface_width, self.surface_height,
+        });
+    }
+}
+
+test "D3D11.isDeviceLostHr classifies DXGI device-lost codes" {
+    try std.testing.expect(isDeviceLostHr(DXGI_ERROR_DEVICE_REMOVED));
+    try std.testing.expect(isDeviceLostHr(DXGI_ERROR_DEVICE_HUNG));
+    try std.testing.expect(isDeviceLostHr(DXGI_ERROR_DEVICE_RESET));
+    try std.testing.expect(!isDeviceLostHr(0));
+    try std.testing.expect(!isDeviceLostHr(-1));
 }
 
 const error_set = error{D3D11InitFailed};

@@ -35,6 +35,7 @@ const tab_index = @import("tab_index.zig");
 const split_view = @import("split_view.zig");
 const tab_slot = @import("tab_slot.zig");
 const tab_context_menu = @import("tab_context_menu.zig");
+const flight_recorder = @import("flight_recorder.zig");
 const session_restore = @import("session_restore.zig");
 const renderer_perf = @import("../../renderer/perf.zig");
 const tab_manager = @import("tab_manager.zig");
@@ -238,6 +239,7 @@ pub const SplitMode = split_view.Mode;
 
 test {
     _ = tab_context_menu;
+    _ = flight_recorder;
     _ = split_view;
     _ = tab_slot;
     _ = @import("web_cdp.zig");
@@ -1819,6 +1821,7 @@ pub fn onWindowClose(self: *App) void {
     });
     self.close_event_seen = true;
     self.setExitIntent(.window_closed);
+    flight_recorder.record(.window_close, @intFromEnum(self.startup_stage), self.countSurfaces());
 
     // Hide the window immediately so it doesn't linger as a transparent
     // rectangle while cleanup (fullCleanup / nci.close / DestroyWindow) runs.
@@ -4002,6 +4005,7 @@ fn handleSize(self: *App, hwnd: os.HWND, _: os.WPARAM, lparam: os.LPARAM) os.LRE
     const lp: usize = @bitCast(lparam);
     const width: u32 = @intCast(lp & 0xFFFF);
     const height: u32 = @intCast((lp >> 16) & 0xFFFF);
+    flight_recorder.record(.wm_size, width, height);
 
     // Update DWM frame margins on every resize (WT: _UpdateFrameMargins in OnSize).
     if (self.nci_window) |nci| {
@@ -4112,6 +4116,10 @@ pub fn stowedExceptionHandler(exception_info: *os.EXCEPTION_POINTERS) callconv(.
         return 0;
     }
     log.err("!!! EXCEPTION code=0x{X:0>8} addr={?} !!!", .{ code, rec.ExceptionAddress });
+    flight_recorder.record(.veh_exception, code, @intFromPtr(rec.ExceptionAddress));
+    if (code == 0xC0000005 or code == 0x80000003 or code == 0xC0000409) {
+        flight_recorder.dumpToCrashDir("veh_fatal");
+    }
     return 0; // EXCEPTION_CONTINUE_SEARCH
 }
 
