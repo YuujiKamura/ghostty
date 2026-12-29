@@ -1581,49 +1581,19 @@ const ReflowCursor = struct {
                 try self.increaseCapacity(list, .hyperlink_bytes);
             }
 
-            // Ensure that the string alloc has sufficient capacity
-            // to dupe the link (and the ID if it's not implicit).
-            const additional_required_string_capacity =
-                src_link.uri.len +
-                switch (src_link.id) {
-                    .explicit => |v| v.len,
-                    .implicit => 0,
-                };
-            // Keep trying until we have enough capacity.
-            while (true) {
-                if (self.page.string_alloc.alloc(
-                    u8,
-                    self.page.memory,
-                    additional_required_string_capacity,
-                )) |slice| {
-                    // We have enough capacity, free the test alloc.
-                    self.page.string_alloc.free(
-                        self.page.memory,
-                        slice,
-                    );
-                    break;
-                } else |_| {
-                    // Grow our capacity until we can fit the extra bytes.
-                    try self.increaseCapacity(
+            // Dupe the hyperlink directly, growing string_bytes on OOM.
+            // A single combined `uri.len + id.len` probe is insufficient because
+            // `dupe` makes two separate chunk-aligned (32B) allocations for
+            // explicit-ID hyperlinks and can require 1 more chunk than the sum.
+            const dst_link = while (true) {
+                if (src_link.dupe(src_page, self.page)) |link| {
+                    break link;
+                } else |err| switch (err) {
+                    error.OutOfMemory => try self.increaseCapacity(
                         list,
                         .string_bytes,
-                    );
+                    ),
                 }
-            }
-
-            const dst_link = src_link.dupe(
-                src_page,
-                self.page,
-            ) catch |err| {
-                // This shouldn't fail since we did a capacity
-                // check above.
-                log.err("link dupe failed with capacity check err={}", .{err});
-                if (comptime std.debug.runtime_safety) {
-                    // Force a crash with safe builds.
-                    unreachable;
-                }
-
-                break :hyperlink;
             };
 
             const dst_id = self.page.hyperlink_set.addWithIdContext(
@@ -1646,19 +1616,15 @@ const ReflowCursor = struct {
                 });
 
                 // We need to recreate the link into the new page.
-                const dst_link2 = src_link.dupe(
-                    src_page,
-                    self.page,
-                ) catch |err2| {
-                    // This shouldn't fail since we did a capacity
-                    // check above.
-                    log.err("link dupe failed with capacity check err={}", .{err2});
-                    if (comptime std.debug.runtime_safety) {
-                        // Force a crash with safe builds.
-                        unreachable;
+                const dst_link2 = while (true) {
+                    if (src_link.dupe(src_page, self.page)) |link| {
+                        break link;
+                    } else |err2| switch (err2) {
+                        error.OutOfMemory => try self.increaseCapacity(
+                            list,
+                            .string_bytes,
+                        ),
                     }
-
-                    break :hyperlink;
                 };
 
                 // We assume this one will succeed. We dupe the link
@@ -11850,6 +11816,63 @@ test "PageList resize reflow exceeds hyperlink memory forcing capacity increase"
     }
 
     // Resize to 1 column wider, unwrapping the row.
+    try s.resize(.{ .cols = s.cols + 1, .reflow = true });
+}
+
+test "PageList resize reflow explicit-id hyperlink 32B chunk boundary" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, 4, 10, 0);
+    defer s.deinit();
+
+    // Grow page 0 to full row capacity and add 1 row on page 1.
+    {
+        const page = &s.pages.first.?.data;
+        page.pauseIntegrityChecks(true);
+        for (page.size.rows..page.capacity.rows) |_| {
+            _ = try s.grow();
+        }
+        page.pauseIntegrityChecks(false);
+        try s.growRows(1);
+        try testing.expectEqual(@as(usize, 2), s.totalPages());
+    }
+
+    // Leave exactly 1 chunk (32 bytes) free in page 0's string_alloc.
+    {
+        const page = &s.pages.first.?.data;
+        const id = try page.insertHyperlink(.{
+            .id = .{ .implicit = 0 },
+            .uri = "a" ** (pagepkg.string_bytes_default - 32),
+        });
+        const rac = page.getRowAndCell(page.size.cols - 1, page.size.rows - 1);
+        rac.row.wrap = true;
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = 'X' },
+        };
+        try page.setHyperlink(rac.row, rac.cell, id);
+    }
+
+    // Put an explicit-ID hyperlink on page 1 whose uri.len + id.len == 32 (1 chunk),
+    // but whose two separate BitmapAllocator(32) allocations need 2 chunks (64 bytes).
+    {
+        const page = &s.pages.last.?.data;
+        const id = try page.insertHyperlink(.{
+            .id = .{ .explicit = "id_12_bytes!" }, // 12 bytes -> 1 chunk
+            .uri = "https://example.com/", // 20 bytes -> 1 chunk
+        });
+        const rac = page.getRowAndCell(0, 0);
+        rac.row.wrap_continuation = true;
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = 'Y' },
+        };
+        try page.setHyperlink(rac.row, rac.cell, id);
+    }
+
+    // Reflowing merges the wrapped row onto page 0 and must grow string_bytes
+    // cleanly rather than panicking on unreachable.
     try s.resize(.{ .cols = s.cols + 1, .reflow = true });
 }
 
