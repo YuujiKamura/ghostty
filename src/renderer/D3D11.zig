@@ -333,6 +333,7 @@ pub fn present(self: *D3D11, target: Target) !void {
     // Copy offscreen target to back buffer, then release ALL references
     // before Present(). FLIP_DISCARD requires no outstanding refs on the
     // back buffer at present time.
+    // UPSTREAM-SHARED-OK: Guard D3D11 CopyResource against target/swapchain dimension mismatch after resize race or ResizeBuffers failure.
     if (target.texture) |src_tex| {
         if (target.width != self.surface_width or target.height != self.surface_height) {
             if (target.width > 0 and target.height > 0) {

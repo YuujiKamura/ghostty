@@ -1581,7 +1581,7 @@ const ReflowCursor = struct {
                 try self.increaseCapacity(list, .hyperlink_bytes);
             }
 
-            // Dupe the hyperlink directly, growing string_bytes on OOM.
+            // UPSTREAM-SHARED-OK: Dupe the hyperlink directly, growing string_bytes on OOM.
             // A single combined `uri.len + id.len` probe is insufficient because
             // `dupe` makes two separate chunk-aligned (32B) allocations for
             // explicit-ID hyperlinks and can require 1 more chunk than the sum.

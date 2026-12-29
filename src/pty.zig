@@ -458,6 +458,7 @@ const WindowsPty = struct {
 
     pub const SetSizeError = error{ResizeFailed};
 
+    // UPSTREAM-SHARED-OK: Clamp u16 winsize to i16 COORD max before ConPTY Create/ResizePseudoConsole @intCast.
     fn clampConPtyCoord(v: u16) i16 {
         return @intCast(@min(v, @as(u16, std.math.maxInt(i16))));
     }
